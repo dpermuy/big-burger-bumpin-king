@@ -1866,12 +1866,15 @@ PPC_FUNC(__imp__VdSwap)
     // completion timing to signal from -- the closest honest equivalent is "by the
     // next vblank, whatever was in flight is done", so reset the counter here, once
     // per real VdSwap call, unconditionally.
-    constexpr uint32_t kGpuManagerSelf = 0xA0009900; // empirically stable this whole
-                                                      // investigation (Findings 20-55) --
-                                                      // allocated very early, before the
-                                                      // large game-heap request (Finding
-                                                      // 51) that shifts later addresses.
-    PPC_STORE_U32(kGpuManagerSelf + 10868, 0);
+    //
+    // The device object is the context the title registers with its interrupt
+    // callback. Never hardcode its address: it moves with every change to the
+    // allocator, and the counter then silently stops being reset (Finding 197).
+    uint32_t device = g_gpuTracer.GraphicsInterruptContext();
+    if (device != 0)
+    {
+        PPC_STORE_U32(device + 10868, 0);
+    }
 
     // Milestone 1 (Metal renderer): record that a real frame was
     // presented. Renderer_IsActive() is false in headless mode (the
