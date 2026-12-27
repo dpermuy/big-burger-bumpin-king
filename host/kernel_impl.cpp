@@ -177,7 +177,8 @@ PPC_FUNC(__imp__XexCheckExecutablePrivilege)
     ctx.r3.u64 = 1;
 }
 
-static uint32_t g_bumpAllocatorNext = 0xA0000000;
+constexpr uint32_t kBumpAllocatorStart = 0xA0000000;
+static uint32_t g_bumpAllocatorNext = kBumpAllocatorStart;
 
 // Confirmed live (phase3 spec, Finding 45) that a host-side buffered-stream read
 // (XdvdfsImage::ReadBytes, via std::istream::read -> memmove) can write a handful of
@@ -198,11 +199,32 @@ static uint32_t g_bumpAllocatorNext = 0xA0000000;
 // while preserving the original relative address layout.
 constexpr uint32_t kBumpAllocatorGap = 0x1000; // 4 KiB safety margin between allocations
 
+constexpr uint32_t kMemCommit = 0x1000;
+constexpr uint32_t kMemDecommit = 0x4000;
+constexpr uint32_t kPageSize = 0x1000;
+
 PPC_FUNC(__imp__NtAllocateVirtualMemory)
 {
     uint32_t baseAddressPtr = (uint32_t)ctx.r3.u64;
     uint32_t regionSizePtr = (uint32_t)ctx.r4.u64;
+    uint32_t allocationType = (uint32_t)ctx.r5.u64;
     uint32_t regionSize = PPC_LOAD_U32(regionSizePtr);
+
+    // The title's heaps reserve a range first and then commit pages at fixed
+    // addresses inside it. That commit must keep the address it asks for:
+    // returning a new region instead corrupted the heap's list of uncommitted
+    // ranges (Finding 195). All guest memory is already backed, so there is
+    // nothing else to do.
+    uint32_t requestedBase = PPC_LOAD_U32(baseAddressPtr);
+    if (requestedBase >= kBumpAllocatorStart && (allocationType & kMemCommit) != 0)
+    {
+        uint32_t start = requestedBase & ~(kPageSize - 1);
+        uint32_t end = (requestedBase + regionSize + (kPageSize - 1)) & ~(kPageSize - 1);
+        PPC_STORE_U32(baseAddressPtr, start);
+        PPC_STORE_U32(regionSizePtr, end - start);
+        ctx.r3.u64 = 0; // STATUS_SUCCESS
+        return;
+    }
 
     constexpr uint32_t kAllocGranularity = 0x10000; // 64 KiB, Xbox 360 allocation granularity
     uint32_t alignedSize = (regionSize + (kAllocGranularity - 1)) & ~(kAllocGranularity - 1);
@@ -218,6 +240,28 @@ PPC_FUNC(__imp__NtAllocateVirtualMemory)
     PPC_STORE_U32(regionSizePtr, alignedSize);
 
     HostPrintln("[kernel] NtAllocateVirtualMemory: {} bytes -> 0x{:X}", alignedSize, allocatedAddress);
+
+    ctx.r3.u64 = 0; // STATUS_SUCCESS
+}
+
+PPC_FUNC(__imp__NtFreeVirtualMemory)
+{
+    uint32_t baseAddressPtr = (uint32_t)ctx.r3.u64;
+    uint32_t regionSizePtr = (uint32_t)ctx.r4.u64;
+    uint32_t freeType = (uint32_t)ctx.r5.u64;
+    uint32_t address = PPC_LOAD_U32(baseAddressPtr);
+    uint32_t regionSize = PPC_LOAD_U32(regionSizePtr);
+
+    // Decommitted pages must read as zero when the heap commits them again.
+    // Released ranges need nothing: the bump allocator never reuses them.
+    if (address >= kBumpAllocatorStart && (freeType & kMemDecommit) != 0 && regionSize != 0)
+    {
+        uint32_t start = address & ~(kPageSize - 1);
+        uint32_t end = (address + regionSize + (kPageSize - 1)) & ~(kPageSize - 1);
+        std::memset(base + start, 0, end - start);
+        PPC_STORE_U32(baseAddressPtr, start);
+        PPC_STORE_U32(regionSizePtr, end - start);
+    }
 
     ctx.r3.u64 = 0; // STATUS_SUCCESS
 }
@@ -245,6 +289,68 @@ struct HandleObject
 static std::unordered_map<uint32_t, HandleObject> g_handleTable;
 static uint32_t g_nextHandle = 0x1000; // avoid colliding with 0 / 0xFFFFFFFF sentinels
 static std::condition_variable g_handleSignalCv;
+
+// Suspend count per thread handle, and the condition variable a suspended thread
+// waits on. Only self-suspension (what this title's WMV decoder workers use to
+// sleep until they get a job) and CREATE_SUSPENDED block at once; there is no
+// portable way to stop another running host thread.
+static std::unordered_map<uint32_t, uint32_t> g_suspendCounts;
+static std::condition_variable g_resumeCv;
+
+static void WaitWhileSuspended(std::unique_lock<std::mutex>& lock, uint32_t handle)
+{
+    g_resumeCv.wait(lock, [handle] { return g_suspendCounts[handle] == 0; });
+}
+
+// Returns the previous suspend count.
+static uint32_t ResumeThread(uint32_t handle)
+{
+    uint32_t previous;
+    {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        uint32_t& count = g_suspendCounts[handle];
+        previous = count;
+        if (count != 0)
+        {
+            count--;
+        }
+    }
+    g_resumeCv.notify_all();
+    return previous;
+}
+
+PPC_FUNC(__imp__NtSuspendThread)
+{
+    uint32_t handle = (uint32_t)ctx.r3.u64;
+    uint32_t previousCountPtr = (uint32_t)ctx.r4.u64;
+
+    std::unique_lock<std::mutex> lock(g_stateMutex);
+    if (previousCountPtr != 0)
+    {
+        PPC_STORE_U32(previousCountPtr, g_suspendCounts[handle]);
+    }
+    g_suspendCounts[handle]++;
+    if (handle == g_currentThreadHandle)
+    {
+        WaitWhileSuspended(lock, handle);
+    }
+    else
+    {
+        HostPrintln("[kernel] NtSuspendThread: thread 0x{:X} suspended by another thread -- not supported, keeps running", handle);
+    }
+    ctx.r3.u64 = 0; // STATUS_SUCCESS
+}
+
+PPC_FUNC(__imp__NtResumeThread)
+{
+    uint32_t previousCountPtr = (uint32_t)ctx.r4.u64;
+    uint32_t previous = ResumeThread((uint32_t)ctx.r3.u64);
+    if (previousCountPtr != 0)
+    {
+        PPC_STORE_U32(previousCountPtr, previous);
+    }
+    ctx.r3.u64 = 0; // STATUS_SUCCESS
+}
 
 // Real per-thread small-data-area/TLS base (Phase 3K). r13 serves a dual
 // role on real Xbox 360: it's the classic PowerPC EABI small-data-area base
@@ -1194,19 +1300,20 @@ PPC_FUNC(__imp__KeReleaseSpinLockFromRaisedIrql)
     // No-op.
 }
 
+constexpr uint32_t kFakeObjectTag = 0xDEAD0000;
+
 PPC_FUNC(__imp__ObReferenceObjectByHandle)
 {
     uint32_t objectOutPtr = (uint32_t)ctx.r5.u64;
 
-    // Fixed sentinel value -- the log shows this gets read back and reused
-    // as the "thread object" argument by KeSetBasePriorityThread/
-    // KeResumeThread/ObDereferenceObject, so it needs to be consistent, not
-    // that it needs to point at a real object (nothing dereferences it).
-    constexpr uint32_t kFakeObjectSentinel = 0xDEAD0001;
+    // Nothing dereferences the object; it only comes back as the argument of
+    // KeSetBasePriorityThread/KeResumeThread/ObDereferenceObject. Carry the
+    // handle in it so KeResumeThread knows which thread it means.
+    uint32_t object = kFakeObjectTag | ((uint32_t)ctx.r3.u64 & 0xFFFF);
 
     if (objectOutPtr != 0)
     {
-        PPC_STORE_U32(objectOutPtr, kFakeObjectSentinel);
+        PPC_STORE_U32(objectOutPtr, object);
     }
 
     ctx.r3.u64 = 0; // STATUS_SUCCESS
@@ -1224,7 +1331,9 @@ PPC_FUNC(__imp__KeSetBasePriorityThread)
 
 PPC_FUNC(__imp__KeResumeThread)
 {
-    ctx.r3.u64 = 0; // previous suspend count
+    uint32_t object = (uint32_t)ctx.r3.u64;
+    bool isThread = (object & 0xFFFF0000) == kFakeObjectTag;
+    ctx.r3.u64 = isThread ? ResumeThread(object & 0xFFFF) : 0; // previous suspend count
 }
 
 PPC_FUNC(__imp__KeInitializeSemaphore)
@@ -1253,6 +1362,7 @@ PPC_FUNC(__imp__ExCreateThread)
     uint32_t xApiThreadStartup = (uint32_t)ctx.r6.u64;
     uint32_t startAddress = (uint32_t)ctx.r7.u64;
     uint64_t startContext = ctx.r8.u64;
+    bool createSuspended = (ctx.r9.u64 & 1) != 0;
 
     constexpr uint32_t kStackSize = 0x40000; // 256 KiB
     uint32_t entryAddress = (xApiThreadStartup != 0) ? xApiThreadStartup : startAddress;
@@ -1272,6 +1382,7 @@ PPC_FUNC(__imp__ExCreateThread)
 
         handle = g_nextHandle++;
         g_handleTable[handle] = HandleObject{ HandleObjectType::Thread, false };
+        g_suspendCounts[handle] = createSuspended ? 1 : 0;
 
         threadId = g_nextThreadId++;
         // Wrapped to [1,5]: the field4/completion-queue subsystem (Finding
@@ -1313,6 +1424,10 @@ PPC_FUNC(__imp__ExCreateThread)
     std::thread hostThread([entryAddress, stackBase, kStackSize, startContext, startAddress, viaTrampoline, base, handle, tlsBase]()
     {
         g_currentThreadHandle = handle;
+        {
+            std::unique_lock<std::mutex> lock(g_stateMutex);
+            WaitWhileSuspended(lock, handle);
+        }
 
         PPCContext threadCtx{};
         threadCtx.r1.u64 = stackBase + kStackSize - 0x10;
@@ -1399,6 +1514,21 @@ PPC_FUNC(__imp__RtlFillMemoryUlong)
     {
         PPC_STORE_U32(dest + i, pattern);
     }
+}
+
+// Length in bytes of the leading run that matches the pattern.
+PPC_FUNC(__imp__RtlCompareMemoryUlong)
+{
+    uint32_t source = (uint32_t)ctx.r3.u64;
+    uint32_t length = (uint32_t)ctx.r4.u64 & ~3u;
+    uint32_t pattern = (uint32_t)ctx.r5.u64;
+
+    uint32_t matched = 0;
+    while (matched < length && PPC_LOAD_U32(source + matched) == pattern)
+    {
+        matched += 4;
+    }
+    ctx.r3.u64 = matched;
 }
 
 PPC_FUNC(__imp__MmGetPhysicalAddress)

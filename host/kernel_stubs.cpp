@@ -314,12 +314,6 @@ PPC_FUNC(__imp__NtFlushBuffersFile)
     ctx.r3.u64 = 0;
 }
 
-PPC_FUNC(__imp__NtFreeVirtualMemory)
-{
-    HostPrintln("[stub] NtFreeVirtualMemory(r3=0x{:X}, r4=0x{:X}, r5=0x{:X}, r6=0x{:X})", ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64);
-    ctx.r3.u64 = 0;
-}
-
 PPC_FUNC(__imp__NtQueryDirectoryFile)
 {
     HostPrintln("[stub] NtQueryDirectoryFile(r3=0x{:X}, r4=0x{:X}, r5=0x{:X}, r6=0x{:X})", ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64);
@@ -344,21 +338,9 @@ PPC_FUNC(__imp__NtQueryVolumeInformationFile)
     ctx.r3.u64 = 0;
 }
 
-PPC_FUNC(__imp__NtResumeThread)
-{
-    HostPrintln("[stub] NtResumeThread(r3=0x{:X}, r4=0x{:X}, r5=0x{:X}, r6=0x{:X})", ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64);
-    ctx.r3.u64 = 0;
-}
-
 PPC_FUNC(__imp__NtSetTimerEx)
 {
     HostPrintln("[stub] NtSetTimerEx(r3=0x{:X}, r4=0x{:X}, r5=0x{:X}, r6=0x{:X})", ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64);
-    ctx.r3.u64 = 0;
-}
-
-PPC_FUNC(__imp__NtSuspendThread)
-{
-    HostPrintln("[stub] NtSuspendThread(r3=0x{:X}, r4=0x{:X}, r5=0x{:X}, r6=0x{:X})", ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64);
     ctx.r3.u64 = 0;
 }
 
@@ -371,12 +353,6 @@ PPC_FUNC(__imp__ObCreateSymbolicLink)
 PPC_FUNC(__imp__ObDeleteSymbolicLink)
 {
     HostPrintln("[stub] ObDeleteSymbolicLink(r3=0x{:X}, r4=0x{:X}, r5=0x{:X}, r6=0x{:X})", ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64);
-    ctx.r3.u64 = 0;
-}
-
-PPC_FUNC(__imp__RtlCompareMemoryUlong)
-{
-    HostPrintln("[stub] RtlCompareMemoryUlong(r3=0x{:X}, r4=0x{:X}, r5=0x{:X}, r6=0x{:X})", ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64);
     ctx.r3.u64 = 0;
 }
 
