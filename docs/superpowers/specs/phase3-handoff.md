@@ -5,7 +5,7 @@ Paste this into a new session started in the repo, or ask it to read this file.
 ## Read first
 
 1. `docs/superpowers/specs/phase3-status-summary.md`
-2. `docs/superpowers/specs/phase3-past-loading-screen-investigation.txt`, Findings 191-208
+2. `docs/superpowers/specs/phase3-past-loading-screen-investigation.txt`, Findings 191-210
 
 ## Working with the project
 
@@ -13,6 +13,8 @@ Paste this into a new session started in the repo, or ask it to read this file.
 - Run: `./build/BigBumpinHost --window --seconds 35` (the default is 10 seconds).
 - `--screenshots DIR` saves the picture once per second, with or without `--window`.
   `--trace` writes every GPU packet to `gpu_trace.log` (about 3 MB per second).
+- To reach a match without a window (menu timing varies a little between runs):
+  `--seconds 75 --press "7:start,8:start,9:start,10:start,11:start,12:start,18:a,20:a,22:a,30:a,34:up,35:left,36:a,40:a,47:a,49:a,51:a,53-75:rt"`
 - Never edit `private/ppc` by hand. Change the tools, `patches/` or `config/`, then
   run `tools/regenerate_ppc.sh` (10 s; a full rebuild takes 40 s).
 - For temporary probes, define a guest function (`sub_XXXXXXXX`) in any host file and
@@ -27,9 +29,13 @@ Paste this into a new session started in the repo, or ask it to read this file.
 
 ## The next step
 
-Get past the title screen. `XamInputGetState` answers "not connected"; it needs a real
-controller and keyboard. After that, watch for `[gpu]` lines: the menu and the levels will
-use shaders and textures the boot does not.
+In order of value:
+
+1. Speed in the arena (16-20 frames per second). Every draw runs in all of the tiles,
+   because `EVENT_WRITE_EXT` reports the whole screen. Fences wait for the GPU.
+2. Sound. Nothing plays yet.
+3. "Create Character" leaves an empty menu. Other arenas and modes are untried: watch for
+   `[gpu]` lines there.
 
 ## Do not
 

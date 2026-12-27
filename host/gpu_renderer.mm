@@ -40,7 +40,8 @@ enum : uint32_t { kPrimRectangleList = 8 };
 struct RenderTarget
 {
     id<MTLTexture> texture;
-    bool initialized = false; // contents are cleared on first use
+    bool initialized = false; // when false, the next use clears it to clearColor
+    float clearColor[4] = {};
 };
 
 struct Shader
@@ -55,12 +56,33 @@ struct CachedTexture
     id<MTLTexture> texture;
     uint64_t contentHash = 0;
     uint64_t checkedEpoch = 0;
+    std::vector<uint64_t> pieces; // serial numbers of the resolves it was made from
+};
+
+// The result of a resolve that has not been written to guest memory. Tiled
+// rendering resolves one surface in several pieces.
+struct ResolvedPiece
+{
+    id<MTLTexture> texture; // same format as the render target; depth as R32Float
+    uint64_t serial;
+    uint32_t base;          // guest address of the 32x32 tile that holds the piece's corner
+    uint32_t left, top;     // position inside that tile
+    uint32_t width, height;
+    uint32_t pitch, bytes;  // of the guest surface, in pixels and bytes per pixel
+    uint32_t format, endian;
+    bool swapRedBlue, depth, depthIsFloat;
+    uint64_t memoryHash;    // sample of the memory it stands for, to notice CPU writes
+    uint64_t checkedEpoch;
+
+    uint32_t TileBytes() const { return 1024 * bytes; }
+    uint32_t PitchTiles() const { return (pitch + 31) / 32; }
+    uint32_t End() const { return base + (((top + height + 31) / 32 - 1) * PitchTiles() + (left + width + 31) / 32) * TileBytes(); }
 };
 
 struct Statistics
 {
-    uint64_t draws = 0, skippedDraws = 0, resolves = 0, swaps = 0, textureUploads = 0;
-    double finishSeconds = 0, resolveSeconds = 0, textureSeconds = 0;
+    uint64_t draws = 0, skippedDraws = 0, resolves = 0, resolvesToMemory = 0, swaps = 0, textureUploads = 0;
+    double finishSeconds = 0, textureSeconds = 0;
 };
 
 uint8_t* g_memory = nullptr;
@@ -73,7 +95,7 @@ id<MTLDevice> g_device;
 id<MTLCommandQueue> g_queue;
 id<MTLBuffer> g_memoryBuffer;
 id<MTLTexture> g_blackTexture;
-id<MTLCommandBuffer> g_commands;
+id<MTLCommandBuffer> g_commands, g_lastSubmitted;
 id<MTLRenderCommandEncoder> g_encoder;
 RenderTarget* g_boundColor[4] = {};
 RenderTarget* g_boundDepth = nullptr;
@@ -85,6 +107,8 @@ std::map<std::vector<uint32_t>, id<MTLRenderPipelineState>> g_pipelines;
 std::map<std::vector<uint32_t>, id<MTLDepthStencilState>> g_depthStates;
 std::map<uint32_t, id<MTLSamplerState>> g_samplers;
 std::map<std::vector<uint32_t>, CachedTexture> g_textures;
+std::vector<ResolvedPiece> g_pieces;
+uint64_t g_nextSerial = 1;
 // Grows whenever the title may have changed memory: textures are compared
 // with guest memory at most once per epoch.
 uint64_t g_epoch = 1;
@@ -117,16 +141,45 @@ id<MTLCommandBuffer> Commands()
     return g_commands;
 }
 
-void SubmitAndWait()
+// Lets the GPU start on the work so far.
+void Submit()
 {
     EndEncoder();
     if (!g_commands) return;
-    auto start = Clock::now();
     [g_commands commit];
-    [g_commands waitUntilCompleted];
-    if (g_commands.error) LogOnce(std::string("command buffer failed: ") + g_commands.error.localizedDescription.UTF8String);
+    g_lastSubmitted = g_commands;
     g_commands = nil;
+}
+
+void SubmitAndWait()
+{
+    Submit();
+    if (!g_lastSubmitted) return;
+    auto start = Clock::now();
+    [g_lastSubmitted waitUntilCompleted]; // the queue runs its buffers in order
+    if (g_lastSubmitted.error) LogOnce(std::string("command buffer failed: ") + g_lastSubmitted.error.localizedDescription.UTF8String);
+    g_lastSubmitted = nil;
     g_statistics.finishSeconds += SecondsSince(start);
+}
+
+// Copies data into a buffer that lives until the GPU has used it.
+struct BufferRange { id<MTLBuffer> buffer; NSUInteger offset; };
+
+BufferRange Upload(const void* data, size_t size)
+{
+    constexpr size_t kBlockSize = 4 << 20;
+    static id<MTLBuffer> block;
+    static size_t used = 0;
+    if (size > kBlockSize) return { [g_device newBufferWithBytes:data length:size options:MTLResourceStorageModeShared], 0 };
+    if (!block || used + size > kBlockSize)
+    {
+        block = [g_device newBufferWithLength:kBlockSize options:MTLResourceStorageModeShared];
+        used = 0;
+    }
+    BufferRange range = { block, used };
+    std::memcpy(static_cast<uint8_t*>(block.contents) + used, data, size);
+    used = (used + size + 255) & ~size_t(255);
+    return range;
 }
 
 // ---- Render targets ----
@@ -170,6 +223,8 @@ void BindTargets(RenderTarget* const color[4], RenderTarget* depth)
         pass.colorAttachments[i].texture = color[i]->texture;
         pass.colorAttachments[i].loadAction = color[i]->initialized ? MTLLoadActionLoad : MTLLoadActionClear;
         pass.colorAttachments[i].storeAction = MTLStoreActionStore;
+        const float* c = color[i]->clearColor;
+        pass.colorAttachments[i].clearColor = MTLClearColorMake(c[0], c[1], c[2], c[3]);
         color[i]->initialized = true;
     }
     g_boundDepth = depth;
@@ -219,8 +274,167 @@ MTLTextureSwizzle MetalSwizzle(uint32_t component)
     return kSwizzles[component & 7];
 }
 
+// ---- Resolved surfaces ----
+
+// Hashes 64 bytes of every 4 KB: enough to notice that the title loaded
+// something else there.
+uint64_t SampleMemory(uint32_t begin, uint32_t end)
+{
+    uint64_t hash = 0;
+    for (uint32_t a = begin; a + 64 <= end; a += 4096) hash = hash * 31 + HashMemory(g_memory + a, 64);
+    return hash;
+}
+
+// Where `piece` lies in a surface that starts at `address`. False if it is
+// not on that surface's grid.
+bool PiecePosition(const ResolvedPiece& piece, uint32_t address, uint32_t pitch, uint32_t bytes, int32_t& x, int32_t& y)
+{
+    if (piece.bytes != bytes || piece.PitchTiles() != (pitch + 31) / 32) return false;
+    int64_t distance = int64_t(piece.base) - address;
+    if (distance % piece.TileBytes() != 0) return false;
+    int32_t tile = int32_t(distance / piece.TileBytes()), pitchTiles = int32_t(piece.PitchTiles());
+    int32_t row = tile >= 0 ? tile / pitchTiles : -((-tile + pitchTiles - 1) / pitchTiles);
+    x = (tile - row * pitchTiles) * 32 + int32_t(piece.left);
+    y = row * 32 + int32_t(piece.top);
+    return true;
+}
+
+void WritePieceToMemory(const ResolvedPiece& piece)
+{
+    SubmitAndWait();
+    std::vector<uint8_t> pixels(size_t(piece.width) * piece.height * piece.bytes);
+    [piece.texture getBytes:pixels.data() bytesPerRow:piece.width * piece.bytes fromRegion:MTLRegionMake2D(0, 0, piece.width, piece.height) mipmapLevel:0];
+    if (piece.depth)
+    {
+        for (size_t i = 0; i < pixels.size(); i += 4)
+        {
+            float d;
+            std::memcpy(&d, pixels.data() + i, 4);
+            uint32_t v = (piece.depthIsFloat ? FloatToFloat20e4(d) : uint32_t(std::min(std::max(d, 0.0f), 1.0f) * 16777215.0f + 0.5f)) << 8;
+            std::memcpy(pixels.data() + i, &v, 4);
+        }
+    }
+    if (piece.swapRedBlue)
+    {
+        for (size_t i = 0; i < pixels.size(); i += 4) std::swap(pixels[i], pixels[i + 2]);
+    }
+    SwapEndian(pixels.data(), pixels.size(), piece.endian);
+    for (uint32_t y = 0; y < piece.height; y++)
+    {
+        WriteTiledRow(g_memory + piece.base, kPhysicalSize - piece.base, pixels.data() + size_t(y) * piece.width * piece.bytes,
+            piece.left, piece.top + y, piece.width, piece.pitch, piece.bytes);
+    }
+    g_statistics.resolvesToMemory++;
+}
+
+void AddPiece(ResolvedPiece&& piece)
+{
+    // Forget what the new piece overwrites.
+    g_pieces.erase(std::remove_if(g_pieces.begin(), g_pieces.end(), [&](const ResolvedPiece& old)
+    {
+        if (old.End() <= piece.base || piece.End() <= old.base) return false;
+        int32_t x, y;
+        if (!PiecePosition(old, piece.base, piece.pitch, piece.bytes, x, y)) return true;
+        int32_t left = int32_t(piece.left), top = int32_t(piece.top);
+        return x < left + int32_t(piece.width) && x + int32_t(old.width) > left && y < top + int32_t(piece.height) && y + int32_t(old.height) > top;
+    }), g_pieces.end());
+    piece.serial = g_nextSerial++;
+    piece.memoryHash = SampleMemory(piece.base, piece.End());
+    piece.checkedEpoch = g_epoch;
+    g_pieces.push_back(std::move(piece));
+}
+
+// Puts a texture together from resolved pieces. Returns nil when guest memory
+// has to be used; pieces the texture overlaps are in memory by then.
+id<MTLTexture> ComposeFromPieces(const TextureFetchConstant& fetch, const TextureFormatInfo& info, CachedTexture& cached, bool alwaysNew)
+{
+    uint32_t size = GuestTextureSize(fetch);
+    std::vector<const ResolvedPiece*> found;
+    for (size_t i = 0; i < g_pieces.size();)
+    {
+        ResolvedPiece& piece = g_pieces[i];
+        if (piece.base >= fetch.address + size || piece.End() <= fetch.address) { i++; continue; }
+        if (piece.checkedEpoch != g_epoch && SampleMemory(piece.base, piece.End()) != piece.memoryHash)
+        {
+            g_pieces.erase(g_pieces.begin() + i); // the title reused the memory
+            continue;
+        }
+        piece.checkedEpoch = g_epoch;
+        i++;
+    }
+    int64_t covered = 0;
+    bool usable = fetch.tiled && fetch.dimension == 1 && info.blockSize == 1 && !(fetch.packedMips && std::min(fetch.width, fetch.height) <= 16);
+    struct Placement { const ResolvedPiece* piece; int32_t x, y, width, height; };
+    std::vector<Placement> placements;
+    std::vector<uint64_t> serials;
+    for (const ResolvedPiece& piece : g_pieces)
+    {
+        if (piece.base >= fetch.address + size || piece.End() <= fetch.address) continue;
+        found.push_back(&piece);
+        int32_t x, y;
+        bool isDepthFetch = fetch.format == 22 || fetch.format == 23;
+        MTLPixelFormat wanted = MetalFormat(info.host);
+        if (!PiecePosition(piece, fetch.address, fetch.pitch, info.bytesPerBlock, x, y) || piece.endian != fetch.endian || piece.depth != isDepthFetch
+            || piece.texture.pixelFormat != wanted || x < 0 || y < 0)
+        {
+            usable = false;
+            continue;
+        }
+        int32_t width = std::min(int32_t(piece.width), int32_t(fetch.width) - x), height = std::min(int32_t(piece.height), int32_t(fetch.height) - y);
+        if (width <= 0 || height <= 0) continue;
+        if (!placements.empty() && placements[0].piece->swapRedBlue != piece.swapRedBlue) usable = false;
+        placements.push_back({ &piece, x, y, width, height });
+        serials.push_back(piece.serial);
+        covered += int64_t(width) * height;
+    }
+    if (found.empty()) return nil;
+    if (!usable || covered < int64_t(fetch.width) * fetch.height)
+    {
+        if (placements.empty() && usable) return nil; // only neighbours
+        LogOnce("resolved surface read through memory: format " + std::to_string(fetch.format) + ", " + std::to_string(fetch.width) + "x" + std::to_string(fetch.height));
+        std::vector<uint64_t> written;
+        for (const ResolvedPiece* piece : found) { WritePieceToMemory(*piece); written.push_back(piece->serial); }
+        g_pieces.erase(std::remove_if(g_pieces.begin(), g_pieces.end(), [&](const ResolvedPiece& p) { return std::find(written.begin(), written.end(), p.serial) != written.end(); }), g_pieces.end());
+        g_epoch++;
+        return nil;
+    }
+    if (cached.texture && cached.pieces == serials) return cached.texture;
+
+    if (!cached.texture || cached.pieces.empty() || alwaysNew)
+    {
+        uint32_t swizzle = fetch.swizzle;
+        if (placements[0].piece->swapRedBlue)
+        {
+            // The pieces keep red first; the guest layout has blue first.
+            for (int i = 0; i < 4; i++)
+            {
+                uint32_t component = (swizzle >> (i * 3)) & 7;
+                if (component == 0 || component == 2) swizzle ^= 2u << (i * 3);
+            }
+        }
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MetalFormat(info.host) width:fetch.width height:fetch.height mipmapped:NO];
+        d.usage = MTLTextureUsageShaderRead;
+        d.storageMode = MTLStorageModeShared;
+        d.swizzle = MTLTextureSwizzleChannelsMake(MetalSwizzle(swizzle), MetalSwizzle(swizzle >> 3), MetalSwizzle(swizzle >> 6), MetalSwizzle(swizzle >> 9));
+        cached.texture = [g_device newTextureWithDescriptor:d];
+    }
+    EndEncoder();
+    id<MTLBlitCommandEncoder> blit = [Commands() blitCommandEncoder];
+    for (const Placement& p : placements)
+    {
+        [blit copyFromTexture:p.piece->texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(p.width, p.height, 1)
+                    toTexture:cached.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(p.x, p.y, 0)];
+    }
+    [blit endEncoding];
+    cached.pieces = serials;
+    cached.contentHash = 0;
+    return cached.texture;
+}
+
 // Only the base level is loaded; mip levels are not implemented yet.
-id<MTLTexture> GetTexture(const uint32_t dwords[6])
+// May end the current encoder. forDisplay: the window reads the result on its
+// own schedule, so it must not be drawn over later.
+id<MTLTexture> GetTexture(const uint32_t dwords[6], bool forDisplay = false)
 {
     TextureFetchConstant fetch = DecodeTextureFetchConstant(dwords);
     if (!fetch.valid || fetch.address == 0) { LogOnce("draw samples an unset texture"); return nil; }
@@ -236,6 +450,8 @@ id<MTLTexture> GetTexture(const uint32_t dwords[6])
 
     std::vector<uint32_t> key = { dwords[0] & 0xFFC00000, dwords[1], dwords[2], fetch.swizzle, dwords[5] & 0xE00 };
     CachedTexture& cached = g_textures[key];
+    if (id<MTLTexture> composed = ComposeFromPieces(fetch, info, cached, forDisplay)) return composed;
+    if (!cached.pieces.empty()) cached = CachedTexture{};
     if (cached.texture && cached.checkedEpoch == g_epoch) return cached.texture;
     auto start = Clock::now();
     cached.checkedEpoch = g_epoch;
@@ -518,35 +734,43 @@ uint32_t BytesPerPixel(MTLPixelFormat format)
     return (format == MTLPixelFormatRGBA16Float || format == MTLPixelFormatRG32Float) ? 8 : 4;
 }
 
-void ClearColorRect(RenderTarget& target, uint32_t info, const Rect& r, uint32_t high, uint32_t low)
+// The registers hold a pixel in the render target's own format.
+void ClearPixel(const RenderTarget& target, uint32_t info, uint32_t high, uint32_t low, uint8_t pixel[8])
 {
     float c[4] = { 0, 0, 0, 1 };
     uint32_t format = (info >> 16) & 0xF;
     MTLPixelFormat pixelFormat = target.texture.pixelFormat;
-    uint8_t pixel[8] = {};
-    if (pixelFormat == MTLPixelFormatRGBA8Unorm || pixelFormat == MTLPixelFormatRGB10A2Unorm || pixelFormat == MTLPixelFormatR32Float)
-    {
-        std::memcpy(pixel, &high, 4); // same bit layout
-    }
-    else if (pixelFormat == MTLPixelFormatRG32Float)
+    if (pixelFormat != MTLPixelFormatRGBA16Float)
     {
         std::memcpy(pixel, &high, 4);
         std::memcpy(pixel + 4, &low, 4);
+        return;
     }
-    else
+    if (format == 3 || format == 12)
     {
-        if (format == 3 || format == 12)
-        {
-            for (int i = 0; i < 3; i++) c[i] = Float7e3ToFloat((high >> (i * 10)) & 0x3FF);
-            c[3] = (high >> 30) / 3.0f;
-        }
-        else if (format == 6 || format == 7)
-        {
-            const uint16_t h[4] = { uint16_t(high), uint16_t(high >> 16), uint16_t(low), uint16_t(low >> 16) };
-            for (int i = 0; i < 4; i++) c[i] = HalfToFloat(h[i]);
-        }
-        PackPixel(32, c, pixel);
+        for (int i = 0; i < 3; i++) c[i] = Float7e3ToFloat((high >> (i * 10)) & 0x3FF);
+        c[3] = (high >> 30) / 3.0f;
     }
+    else if (format == 6 || format == 7)
+    {
+        const uint16_t h[4] = { uint16_t(high), uint16_t(high >> 16), uint16_t(low), uint16_t(low >> 16) };
+        for (int i = 0; i < 4; i++) c[i] = HalfToFloat(h[i]);
+    }
+    PackPixel(32, c, pixel);
+}
+
+void ColorFromClearValue(const RenderTarget& target, uint32_t info, uint32_t high, uint32_t low, float color[4])
+{
+    uint8_t pixel[8] = {};
+    ClearPixel(target, info, high, low, pixel);
+    UnpackPixel(target.texture.pixelFormat, pixel, color);
+}
+
+void ClearColorRect(RenderTarget& target, uint32_t info, const Rect& r, uint32_t high, uint32_t low)
+{
+    MTLPixelFormat pixelFormat = target.texture.pixelFormat;
+    uint8_t pixel[8] = {};
+    ClearPixel(target, info, high, low, pixel);
     uint32_t bytes = BytesPerPixel(pixelFormat), width = r.right - r.left, height = r.bottom - r.top;
     std::vector<uint8_t> data(size_t(width) * height * bytes);
     for (size_t i = 0; i < size_t(width) * height; i++) std::memcpy(data.data() + i * bytes, pixel, bytes);
@@ -568,32 +792,41 @@ void ClearDepth(RenderTarget& target, uint32_t info, uint32_t value)
     target.initialized = true;
 }
 
-// Reads a rectangle of a depth surface as packed 24-bit depth + stencil.
-std::vector<uint8_t> ReadDepth(RenderTarget& target, uint32_t info, const Rect& r)
+// Copies a rectangle of a render target into a texture of its own. Depth
+// becomes R32Float; stencil is dropped.
+id<MTLTexture> CopyTarget(RenderTarget& target, const Rect& r, bool depth)
 {
     uint32_t width = r.right - r.left, height = r.bottom - r.top;
-    id<MTLBuffer> depth = [g_device newBufferWithLength:size_t(width) * height * 4 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> stencil = [g_device newBufferWithLength:size_t(width) * height options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:depth ? MTLPixelFormatR32Float : target.texture.pixelFormat
+                                                                                 width:width height:height mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModeShared;
+    id<MTLTexture> copy = [g_device newTextureWithDescriptor:d];
+    if (!target.initialized)
+    {
+        RenderTarget* color[4] = { depth ? nullptr : &target };
+        BindTargets(color, depth ? &target : nullptr); // performs the pending clear
+    }
+    EndEncoder();
     id<MTLBlitCommandEncoder> blit = [Commands() blitCommandEncoder];
     MTLOrigin origin = MTLOriginMake(r.left, r.top, 0);
     MTLSize size = MTLSizeMake(width, height, 1);
-    [blit copyFromTexture:target.texture sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size toBuffer:depth destinationOffset:0
-        destinationBytesPerRow:width * 4 destinationBytesPerImage:0 options:MTLBlitOptionDepthFromDepthStencil];
-    [blit copyFromTexture:target.texture sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size toBuffer:stencil destinationOffset:0
-        destinationBytesPerRow:width destinationBytesPerImage:0 options:MTLBlitOptionStencilFromDepthStencil];
-    [blit endEncoding];
-    SubmitAndWait();
-    std::vector<uint8_t> out(size_t(width) * height * 4);
-    const float* d = static_cast<const float*>(depth.contents);
-    const uint8_t* s = static_cast<const uint8_t*>(stencil.contents);
-    bool isFloat = (info >> 16) & 1;
-    for (size_t i = 0; i < size_t(width) * height; i++)
+    if (depth)
     {
-        uint32_t bits = isFloat ? FloatToFloat20e4(d[i]) : uint32_t(std::min(std::max(d[i], 0.0f), 1.0f) * 16777215.0f + 0.5f);
-        uint32_t v = (bits << 8) | s[i];
-        std::memcpy(out.data() + i * 4, &v, 4);
+        // Metal copies depth to color only by way of a buffer.
+        id<MTLBuffer> buffer = [g_device newBufferWithLength:size_t(width) * height * 4 options:MTLResourceStorageModePrivate];
+        [blit copyFromTexture:target.texture sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size toBuffer:buffer destinationOffset:0
+            destinationBytesPerRow:width * 4 destinationBytesPerImage:0 options:MTLBlitOptionDepthFromDepthStencil];
+        [blit copyFromBuffer:buffer sourceOffset:0 sourceBytesPerRow:width * 4 sourceBytesPerImage:0 sourceSize:size
+                   toTexture:copy destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     }
-    return out;
+    else
+    {
+        [blit copyFromTexture:target.texture sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
+                    toTexture:copy destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    }
+    [blit endEncoding];
+    return copy;
 }
 
 void Resolve(const GpuRegisterState& regs, const std::vector<uint32_t>& indices)
@@ -638,64 +871,73 @@ void Resolve(const GpuRegisterState& regs, const std::vector<uint32_t>& indices)
         uint32_t width = r.right - r.left, height = r.bottom - r.top;
         uint32_t destFormat = (destInfo >> 7) & 0x3F, destPitch = regs.ReadRegister(RB_COPY_DEST_PITCH) & 0x3FFF;
         TextureFormatInfo format = GetTextureFormatInfo(destFormat);
-        std::vector<uint8_t> pixels;
-        uint32_t bytes = format.bytesPerBlock;
-        if (depth)
+        uint32_t base = regs.ReadRegister(RB_COPY_DEST_BASE) & 0x1FFFFFFF;
+        bool swap = (destInfo >> 24) & 1;
+        float scale = __builtin_ldexpf(1.0f, int32_t(destInfo << 10) >> 26);
+        RenderTarget& target = GetTarget(depth ? depthInfo : colorInfo, pitch, depth);
+        MTLPixelFormat sourceFormat = target.texture.pixelFormat;
+        bool sameLayout = depth || (scale == 1.0f && ((sourceFormat == MTLPixelFormatRGBA8Unorm && destFormat == 6)
+            || (sourceFormat == MTLPixelFormatRGB10A2Unorm && destFormat == 7 && !swap) || (sourceFormat == MTLPixelFormatRGBA16Float && destFormat == 32 && !swap)));
+        g_statistics.resolves++;
+        if (sameLayout)
         {
-            EndEncoder();
-            pixels = ReadDepth(GetTarget(depthInfo, pitch, true), depthInfo, r);
-            bytes = 4;
+            ResolvedPiece piece = {};
+            piece.texture = CopyTarget(target, r, depth);
+            piece.bytes = depth ? 4 : format.bytesPerBlock;
+            piece.pitch = destPitch;
+            // The base already points at the 32x32 tile grid origin the
+            // rectangle's coordinates count from.
+            piece.base = base + ((uint32_t(r.top) / 32) * piece.PitchTiles() + uint32_t(r.left) / 32) * piece.TileBytes();
+            piece.left = uint32_t(r.left) % 32;
+            piece.top = uint32_t(r.top) % 32;
+            piece.width = width;
+            piece.height = height;
+            piece.format = destFormat;
+            piece.endian = destInfo & 7;
+            piece.swapRedBlue = swap && !depth;
+            piece.depth = depth;
+            piece.depthIsFloat = (depthInfo >> 16) & 1;
+            if (uint64_t(piece.base) < kPhysicalSize && piece.End() <= kPhysicalSize) AddPiece(std::move(piece));
         }
         else
         {
-            RenderTarget& target = GetTarget(colorInfo, pitch, false);
+            // The layout changes: convert on the CPU, straight to memory.
             SubmitAndWait();
-            MTLPixelFormat sourceFormat = target.texture.pixelFormat;
-            uint32_t sourceBytes = BytesPerPixel(sourceFormat);
-            std::vector<uint8_t> source(size_t(width) * height * sourceBytes);
+            uint32_t bytes = format.bytesPerBlock, sourceBytes = BytesPerPixel(sourceFormat);
+            std::vector<uint8_t> source(size_t(width) * height * sourceBytes), pixels(size_t(width) * height * bytes);
             [target.texture getBytes:source.data() bytesPerRow:width * sourceBytes fromRegion:MTLRegionMake2D(r.left, r.top, width, height) mipmapLevel:0];
-            bool swap = (destInfo >> 24) & 1;
-            float scale = __builtin_ldexpf(1.0f, int32_t(destInfo << 10) >> 26);
-            bool sameLayout = scale == 1.0f && ((sourceFormat == MTLPixelFormatRGBA8Unorm && destFormat == 6)
-                || (sourceFormat == MTLPixelFormatRGB10A2Unorm && destFormat == 7 && !swap) || (sourceFormat == MTLPixelFormatRGBA16Float && destFormat == 32 && !swap));
-            if (sameLayout)
+            for (size_t i = 0; i < size_t(width) * height; i++)
             {
-                if (swap)
-                {
-                    for (size_t i = 0; i < source.size(); i += 4) std::swap(source[i], source[i + 2]);
-                }
-                pixels = std::move(source);
+                float c[4];
+                UnpackPixel(sourceFormat, source.data() + i * sourceBytes, c);
+                for (float& v : c) v *= scale;
+                if (swap) std::swap(c[0], c[2]);
+                if (!format.supported || !PackPixel(destFormat, c, pixels.data() + i * bytes)) { LogOnce("resolve to format " + std::to_string(destFormat)); return; }
             }
-            else
+            SwapEndian(pixels.data(), pixels.size(), destInfo & 7);
+            for (uint32_t y = 0; y < height; y++)
             {
-                pixels.resize(size_t(width) * height * bytes);
-                for (size_t i = 0; i < size_t(width) * height; i++)
-                {
-                    float c[4];
-                    UnpackPixel(sourceFormat, source.data() + i * sourceBytes, c);
-                    for (float& v : c) v *= scale;
-                    if (swap) std::swap(c[0], c[2]);
-                    if (!format.supported || !PackPixel(destFormat, c, pixels.data() + i * bytes)) { LogOnce("resolve to format " + std::to_string(destFormat)); return; }
-                }
+                WriteTiledRow(g_memory + base, kPhysicalSize - base, pixels.data() + size_t(y) * width * bytes, r.left, r.top + y, width, destPitch, bytes);
             }
+            g_epoch++;
+            g_statistics.resolvesToMemory++;
         }
-        auto start = Clock::now();
-        SwapEndian(pixels.data(), pixels.size(), destInfo & 7);
-        uint32_t base = regs.ReadRegister(RB_COPY_DEST_BASE) & 0x1FFFFFFF;
-        for (uint32_t y = 0; y < height; y++)
-        {
-            WriteTiledRow(g_memory + base, kPhysicalSize - base, pixels.data() + size_t(y) * width * bytes, r.left, r.top + y, width, destPitch, bytes);
-        }
-        g_epoch++;
-        g_statistics.resolves++;
-        g_statistics.resolveSeconds += SecondsSince(start);
     }
     else if (command == 2)
     {
         LogOnce("constant-fill resolve is not implemented");
     }
 
-    if (control & 0x100)
+    if ((control & 0x100) && r.left == 0 && r.top == 0 && r.right == int32_t(pitch))
+    {
+        // The rectangle starts the surface and spans it: nothing below is live,
+        // so clearing on next use, without waiting for the GPU, is enough.
+        RenderTarget& target = GetTarget(colorInfo, pitch, false);
+        EndEncoder();
+        target.initialized = false;
+        ColorFromClearValue(target, colorInfo, regs.ReadRegister(RB_COLOR_CLEAR), regs.ReadRegister(RB_COLOR_CLEAR_LO), target.clearColor);
+    }
+    else if (control & 0x100)
     {
         SubmitAndWait();
         ClearColorRect(GetTarget(colorInfo, pitch, false), colorInfo, r, regs.ReadRegister(RB_COLOR_CLEAR), regs.ReadRegister(RB_COLOR_CLEAR_LO));
@@ -705,27 +947,28 @@ void Resolve(const GpuRegisterState& regs, const std::vector<uint32_t>& indices)
         EndEncoder();
         ClearDepth(GetTarget(depthInfo, pitch, true), depthInfo, regs.ReadRegister(RB_DEPTH_CLEAR));
     }
+    Submit(); // keep the GPU busy while the next tile is recorded
 }
 
-void SaveScreenshot(const uint32_t dwords[6])
+void SaveScreenshot(id<MTLTexture> texture)
 {
-    if (g_screenshotDirectory.empty() || Clock::now() < g_nextScreenshot) return;
+    MTLPixelFormat format = texture.pixelFormat;
+    if (g_screenshotDirectory.empty() || Clock::now() < g_nextScreenshot || (format != MTLPixelFormatRGBA8Unorm && format != MTLPixelFormatRGB10A2Unorm)) return;
     g_nextScreenshot = Clock::now() + std::chrono::seconds(1);
-    TextureFetchConstant fetch = DecodeTextureFetchConstant(dwords);
-    TextureFormatInfo info = GetTextureFormatInfo(fetch.format);
-    uint32_t size = GuestTextureSize(fetch);
-    if (!info.supported || (info.host != HostTextureFormat::RGBA8 && info.host != HostTextureFormat::RGB10A2) || fetch.address + uint64_t(size) > kPhysicalSize) return;
-    DecodedTexture decoded = DecodeTexture(fetch, g_memory + fetch.address, size);
-    MTLPixelFormat format = MetalFormat(info.host);
-    NSBitmapImageRep* image = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:fetch.width pixelsHigh:fetch.height bitsPerSample:8
-        samplesPerPixel:3 hasAlpha:NO isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:fetch.width * 3 bitsPerPixel:24];
+    size_t width = texture.width, height = texture.height;
+    std::vector<uint8_t> pixels(width * height * 4);
+    [texture getBytes:pixels.data() bytesPerRow:width * 4 fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+    // getBytes ignores the texture's swizzle.
+    MTLTextureSwizzleChannels swizzle = texture.swizzle;
+    const MTLTextureSwizzle channels[3] = { swizzle.red, swizzle.green, swizzle.blue };
+    NSBitmapImageRep* image = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:width pixelsHigh:height bitsPerSample:8
+        samplesPerPixel:3 hasAlpha:NO isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:width * 3 bitsPerPixel:24];
     uint8_t* out = image.bitmapData;
-    for (size_t i = 0; i < size_t(fetch.width) * fetch.height; i++)
+    for (size_t i = 0; i < width * height; i++)
     {
-        float c[8] = { 0, 0, 0, 0, 0, 1, 0, 0 };
-        UnpackPixel(format, decoded.data.data() + i * 4, c);
-        c[4] = 0;
-        for (int k = 0; k < 3; k++) out[i * 3 + k] = uint8_t(c[(fetch.swizzle >> (k * 3)) & 7] * 255.0f + 0.5f);
+        float c[6] = { 0, 1, 0, 0, 0, 0 }; // indexed by MTLTextureSwizzle: zero, one, red, green, blue, alpha
+        UnpackPixel(format, pixels.data() + i * 4, c + 2);
+        for (int k = 0; k < 3; k++) out[i * 3 + k] = uint8_t(c[channels[k]] * 255.0f + 0.5f);
     }
     NSData* png = [image representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
     char name[32];
@@ -835,6 +1078,20 @@ void Draw(const GpuRegisterState& regs, uint32_t primitiveType, const std::vecto
     uniforms.pointSize = float(regs.ReadRegister(PA_SU_POINT_SIZE) & 0xFFFF) / 8.0f;
     for (int i = 0; i < 4; i++) uniforms.colorScale[i] = __builtin_ldexpf(1.0f, int32_t(colorInfo[i] << 6) >> 26);
 
+    // Textures first: they may need copies, which end the current encoder.
+    struct BoundTexture { id<MTLTexture> texture; id<MTLSamplerState> sampler; };
+    std::vector<BoundTexture> bound[2];
+    for (int stage = 0; stage < 2; stage++)
+    {
+        const Shader* shader = stage == 0 ? vs : ps;
+        if (!shader) continue;
+        for (const TextureBinding& binding : shader->translation.textures)
+        {
+            const uint32_t* fetch = uniforms.fetch + binding.fetchConstant * 6;
+            id<MTLTexture> texture = GetTexture(fetch);
+            bound[stage].push_back({ texture ? texture : g_blackTexture, GetSampler(fetch, binding) });
+        }
+    }
     BindTargets(color, depth);
     id<MTLRenderCommandEncoder> e = g_encoder;
     [e setRenderPipelineState:pipeline];
@@ -862,33 +1119,34 @@ void Draw(const GpuRegisterState& regs, uint32_t primitiveType, const std::vecto
     [e setVertexBuffer:g_memoryBuffer offset:0 atIndex:0];
     [e setVertexBytes:constants[0] length:sizeof(constants[0]) atIndex:1];
     [e setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:2];
-    if (indices.size() * 4 <= 4096) [e setVertexBytes:indices.data() length:indices.size() * 4 atIndex:3];
-    else [e setVertexBuffer:[g_device newBufferWithBytes:indices.data() length:indices.size() * 4 options:MTLResourceStorageModeShared] offset:0 atIndex:3];
+    BufferRange indexData = Upload(indices.data(), indices.size() * 4);
+    if (rect) [e setVertexBuffer:indexData.buffer offset:indexData.offset atIndex:3];
     [e setFragmentBytes:constants[1] length:sizeof(constants[1]) atIndex:1];
     [e setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:2];
-    auto bindTextures = [&](const Shader& shader, bool pixel)
+    for (int stage = 0; stage < 2; stage++)
     {
-        for (size_t i = 0; i < shader.translation.textures.size(); i++)
+        for (size_t i = 0; i < bound[stage].size(); i++)
         {
-            const TextureBinding& binding = shader.translation.textures[i];
-            const uint32_t* fetch = uniforms.fetch + binding.fetchConstant * 6;
-            id<MTLTexture> texture = GetTexture(fetch);
-            if (!texture) texture = g_blackTexture;
-            if (pixel)
+            if (stage == 1)
             {
-                [e setFragmentTexture:texture atIndex:i];
-                [e setFragmentSamplerState:GetSampler(fetch, binding) atIndex:i];
+                [e setFragmentTexture:bound[stage][i].texture atIndex:i];
+                [e setFragmentSamplerState:bound[stage][i].sampler atIndex:i];
             }
             else
             {
-                [e setVertexTexture:texture atIndex:i];
-                [e setVertexSamplerState:GetSampler(fetch, binding) atIndex:i];
+                [e setVertexTexture:bound[stage][i].texture atIndex:i];
+                [e setVertexSamplerState:bound[stage][i].sampler atIndex:i];
             }
         }
-    };
-    bindTextures(*vs, false);
-    if (ps) bindTextures(*ps, true);
-    [e drawPrimitives:metalType vertexStart:0 vertexCount:rect ? indices.size() * 2 : indices.size()];
+    }
+    if (rect)
+    {
+        [e drawPrimitives:metalType vertexStart:0 vertexCount:indices.size() * 2];
+    }
+    else
+    {
+        [e drawIndexedPrimitives:metalType indexCount:indices.size() indexType:MTLIndexTypeUInt32 indexBuffer:indexData.buffer indexBufferOffset:indexData.offset];
+    }
     g_statistics.draws++;
 }
 }
@@ -952,14 +1210,15 @@ void GpuRenderer_Swap(const uint32_t fetchConstant[6])
 {
     @autoreleasepool
     {
+        g_epoch++;
+        id<MTLTexture> texture = GetTexture(fetchConstant, true);
         GpuRenderer_Finish();
-        id<MTLTexture> texture = GetTexture(fetchConstant);
         if (!texture) return;
         {
             std::lock_guard<std::mutex> lock(g_frontBufferMutex);
             g_frontBuffer = texture;
         }
-        SaveScreenshot(fetchConstant);
+        SaveScreenshot(texture);
         g_statistics.swaps++;
     }
 }
@@ -967,8 +1226,8 @@ void GpuRenderer_Swap(const uint32_t fetchConstant[6])
 void GpuRenderer_PrintStatistics()
 {
     const Statistics& s = g_statistics;
-    fprintf(stderr, "[gpu] %llu draws (%llu skipped), %llu resolves, %llu swaps, %llu texture uploads; seconds waiting %.2f, resolving %.2f, loading textures %.2f\n",
-        s.draws, s.skippedDraws, s.resolves, s.swaps, s.textureUploads, s.finishSeconds, s.resolveSeconds, s.textureSeconds);
+    fprintf(stderr, "[gpu] %llu draws (%llu skipped), %llu resolves (%llu through memory), %llu swaps, %llu texture uploads; seconds waiting %.2f, loading textures %.2f\n",
+        s.draws, s.skippedDraws, s.resolves, s.resolvesToMemory, s.swaps, s.textureUploads, s.finishSeconds, s.textureSeconds);
 }
 
 id<MTLDevice> GpuRenderer_Device() { return g_device; }

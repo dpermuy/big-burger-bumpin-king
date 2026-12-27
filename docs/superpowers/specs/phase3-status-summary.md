@@ -1,6 +1,6 @@
-# Phase 3 status: the title screen is on screen
+# Phase 3 status: a match can be played through
 
-Summary through Finding 208. Full evidence is in
+Summary through Finding 210. Full evidence is in
 `phase3-past-loading-screen-investigation.txt`.
 
 ## What works
@@ -9,14 +9,19 @@ Summary through Finding 208. Full evidence is in
 - The intro videos are decoded in turn, up to `BB_Bump_PressStart.wmv` (Finding 195).
 - The game submits GPU commands for the whole run, including the textured quads that
   show the videos: about 17,450 `DRAW_INDX` packets in 50 s (Findings 198-204).
-- The window shows the videos and the title screen, "Press START" included (Finding 205).
-  Swaps run at about 25 per second averaged over the boot, the same with and without
-  rendering.
+- The window shows the videos, the menus and the 3D arena (Findings 205-210).
+- Keyboard, controller and scripted input. A scripted run plays a Last Man Standing match
+  in The Broiler from boot to the score screen (Finding 209).
+- Speed: 25 to 30 frames per second in the menus, 16 to 20 in the arena.
 - No refused indirect calls, and memory use stays flat.
 
-## What is broken
+## What is broken or missing
 
-The game cannot go past the title screen: no controller is connected yet.
+- No sound.
+- The arena is too slow.
+- "Create Character" leaves an empty menu.
+- Nobody is signed in, so the game says progress is not saved.
+- Only one arena and one game mode have been tried. Real controllers are untested.
 
 ## What was wrong before
 
@@ -36,6 +41,8 @@ The game cannot go past the title screen: no controller is connected yet.
 | 204 | Guest memory never freed | `host/guest_heap.h` |
 | 205-207 | Renderer could not draw textured or computed shaders | `host/gpu_renderer.mm`, `host/xenos_shader.cpp`, `host/xenos_texture.cpp` |
 | 208 | Videos on the far plane failed the depth test | `host/xenos_shader.cpp` (workaround) |
+| 209 | No controller | `host/input.mm` |
+| 210 | Each frame waited for the GPU 67 times | `host/gpu_renderer.mm` |
 
 ## Corrections to earlier findings
 
@@ -54,6 +61,7 @@ The game cannot go past the title screen: no controller is connected yet.
 - Mip levels, 3D textures, and multisampling (4x surfaces are drawn at one sample).
 - EDRAM shared by surfaces of different formats: each format has its own host texture.
 - Gamma color targets, memory export, vertex fetches in pixel shaders.
-- Cube maps and shader loops are written but no game content has exercised them.
+- Resolved pixels are not visible to the CPU (Finding 210).
+- Cube maps and shader loops are written but not known to be used by the game yet.
 
 The renderer prints a `[gpu]` line the first time it meets something it cannot do.

@@ -143,9 +143,8 @@ static Interpolants finishVertex(Interpolants o, constant DrawUniforms& u) {
 }
 
 vertex Interpolants vs_main(uint vid [[vertex_id]], device const uint* memory [[buffer(0)]],
-                            constant float4* c [[buffer(1)]], constant DrawUniforms& u [[buffer(2)]],
-                            device const uint* indices [[buffer(3)]] TEXTURE_PARAMS) {
-    return finishVertex(guestVertex(float(indices[vid]), memory, c, u TEXTURE_ARGS), u);
+                            constant float4* c [[buffer(1)]], constant DrawUniforms& u [[buffer(2)]] TEXTURE_PARAMS) {
+    return finishVertex(guestVertex(float(vid), memory, c, u TEXTURE_ARGS), u);
 }
 
 static Interpolants combine(Interpolants a, Interpolants b, Interpolants d) {

@@ -10057,3 +10057,20 @@ the test fails: the text appeared, the videos did not. The matrix constant (0x3F
 is the correctly rounded one. Less exact arithmetic in the console's shader unit would
 explain it (truncating gives 49999.996, which passes), but this is not confirmed. The
 workaround moves projected vertices within one 24-bit step of depth 0 to that step.
+
+Finding 209: input works, and a full match runs. `XamInputGetState` always answered "not connected".
+`host/input.mm` now combines the keyboard, connected controllers and a script given with
+`--press`. A scripted run goes from boot through the menus into The Broiler (Last Man
+Standing), through the countdown and the match to the score screen, in 75 s. About 40
+shaders are used in the arena; all translate, and the renderer reports nothing it cannot
+do. Not checked: whether the player's car follows the stick, and real controllers.
+
+Finding 210: resolved surfaces stay on the GPU. The arena ran at 6 frames per second: each frame
+waited for the GPU 67 times and moved 60 resolved rectangles through tiled guest memory.
+Resolves now keep a host texture, remembered by guest address, and later fetches are put
+together from those. A resolve is written to memory only when a fetch reads it in another
+layout, which has not happened yet. A sample of the memory below shows when the title has
+reused it. With index buffers in place of expanded vertices, the arena runs at 16 to 20
+frames per second. Limit: the CPU does not see resolved pixels.
+
+Open: "Create Character" in the main menu leaves an empty menu (seen in four runs).

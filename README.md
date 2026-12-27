@@ -1,8 +1,8 @@
 # Big Bumpin' recompiled
 
 A static recompilation of the Xbox 360 game *Big Bumpin'* to native code, built with
-[XenonRecomp](https://github.com/hedge-dev/XenonRecomp). It is in an early state:
-see the [progress page](https://dpermuy.github.io/big-burger-bumpin-king/) and
+[XenonRecomp](https://github.com/hedge-dev/XenonRecomp). It boots, shows its
+menus and runs a match, without sound so far: see the [progress page](https://dpermuy.github.io/big-burger-bumpin-king/) and
 [the current status](docs/superpowers/specs/phase3-status-summary.md).
 
 No game files are included. You need your own copy of the disc.
@@ -19,12 +19,17 @@ Needs CMake, Ninja and Homebrew LLVM.
 5. `cmake --build build`
 
 Run with `./build/BigBumpinHost --window --seconds 60`. Add `--screenshots DIR` to save the
-picture once per second. Run the tests with `ctest --test-dir build`.
+picture once per second.
+
+Keys: arrows and return (Start), space (A), X (B), C (X), V (Y), tab (Back), WASD (stick),
+left shift and left control (triggers), Q and E (shoulders). Controllers should work too.
+
+Run the tests with `ctest --test-dir build`.
 
 ## Layout
 
 - `host/`: the runtime: kernel, file system, GPU command parser, shader
-  translator, Metal renderer
+  translator, Metal renderer, input
 - `tools/`: code generation and the progress page
 - `patches/`, `config/`: changes to and settings for XenonRecomp
 - `docs/`: designs, plans and the investigation log

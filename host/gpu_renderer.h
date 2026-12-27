@@ -7,9 +7,10 @@
 // Executes Xenos draws with Metal. Everything here runs on the GPU pump
 // thread, except GpuRenderer_FrontBuffer, which the window calls.
 //
-// Draws go to host textures that stand in for EDRAM. A resolve waits for the
-// GPU and writes the pixels to guest memory in the console's tiled layout, so
-// texture fetches, the swap, and the CPU all see them where the title expects.
+// Draws go to host textures that stand in for EDRAM. A resolve keeps its result
+// on the GPU, remembered by guest address; texture fetches and the swap find it
+// there. It is written to guest memory only when a fetch reads it in another
+// layout. The CPU does not see resolved pixels.
 
 // physicalMemory: start of the 512 MB of guest physical memory in the host.
 // screenshotDirectory: when not empty, the picture shown is saved there as a

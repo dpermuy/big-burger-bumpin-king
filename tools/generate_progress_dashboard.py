@@ -37,8 +37,9 @@ MILESTONES = [
     ("Press Start\nvideo reached", 195),
     ("Video draws\nsubmitted", 204),
     ("Title screen\nvisible", 205),
-    ("Main menu", None),
-    ("In game", None),
+    ("Menus\nwork", 209),
+    ("First match\nplayed", 209),
+    ("Sound", None),
 ]
 
 PREFIX_RE = re.compile(r"^(Nt|Ke|Rtl|Mm|Ex|Xam|Vd|Xex2|Xex|NetDll|X|Dbg|Hal|Obj|Io|__)")
