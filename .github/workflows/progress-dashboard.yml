@@ -19,6 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the dashboard counts commits
 
       - name: Generate dashboard
         run: python3 tools/generate_progress_dashboard.py

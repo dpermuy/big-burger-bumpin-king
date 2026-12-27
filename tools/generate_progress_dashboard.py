@@ -3,12 +3,15 @@
 
 Reads host/kernel_imports.txt, host/kernel_impl.cpp, host/kernel_stubs.cpp,
 private/ppc/*.cpp, git history, and the phase3 findings log, then writes a
-self-contained HTML dashboard to site/index.html. Run by
+self-contained HTML dashboard to site/index.html. private/ppc never exists in
+CI, so a local run also saves its numbers to docs/recomp_stats.json, which is
+committed and used there. Run by
 .github/workflows/progress-dashboard.yml on every push to the default
 branch; safe to run locally too (no side effects outside site/).
 """
 
 import html
+import json
 import re
 import subprocess
 import sys
@@ -20,15 +23,20 @@ OUT_DIR = ROOT / "site"
 
 FINDINGS_LOG = ROOT / "docs/superpowers/specs/phase3-past-loading-screen-investigation.txt"
 
-# Boot-progress milestones, in order. "current" is inferred as the last
-# milestone whose marker text appears in the findings log; edit this list
-# as the investigation reaches new named stages.
+STATS_FILE = ROOT / "docs/recomp_stats.json"
+
+# Boot-progress milestones, in order, each with the finding that established it
+# (None: not reached yet). Edit this list as the investigation reaches new stages.
 MILESTONES = [
-    ("Guest memory\nimage loaded", "Guest memory image ready"),
-    ("Disc I/O +\nAPC delivery", "Finding 11"),
-    ("Loading-screen\nasset load", "Finding 12"),
-    ("Boot retry loop\n(sub_8212DAE8)", "Finding 16"),
-    ("First rendered\nframe", None),  # not yet reached
+    ("Guest memory\nimage loaded", 1),
+    ("Disc I/O +\nAPC delivery", 11),
+    ("Loading-screen\nassets", 12),
+    ("First draws\nrendered", 143),
+    ("All boot\npackages loaded", 193),
+    ("Intro videos\ndecoded", 195),
+    ("Press Start\nvideo reached", 195),
+    ("Videos and\nmenu on screen", None),
+    ("In game", None),
 ]
 
 PREFIX_RE = re.compile(r"^(Nt|Ke|Rtl|Mm|Ex|Xam|Vd|Xex2|Xex|NetDll|X|Dbg|Hal|Obj|Io|__)")
@@ -78,22 +86,20 @@ def kernel_coverage():
 
 
 def function_stats():
-    # private/ppc is XenonRecomp-generated output and is gitignored (see .gitignore) --
-    # it never exists in a fresh CI checkout, only in a developer's local worktree after
-    # running the generator manually. Returning (None, None) here (rather than 0, 0) lets
-    # the dashboard say "not available" instead of falsely implying zero functions have
-    # been recompiled.
     ppc_dir = ROOT / "private/ppc"
-    total_lines = 0
-    total_funcs = 0
-    found_any = False
-    if ppc_dir.exists():
-        for f in ppc_dir.glob("*.cpp"):
-            found_any = True
-            text = f.read_text(errors="ignore")
-            total_lines += text.count("\n")
-            total_funcs += len(re.findall(r"PPC_FUNC_IMPL\(__imp__sub_", text))
-    return (total_funcs, total_lines) if found_any else (None, None)
+    sources = sorted(ppc_dir.glob("ppc_recomp.*.cpp")) if ppc_dir.exists() else []
+    if sources:
+        texts = [f.read_text(errors="ignore") for f in sources]
+        stats = {
+            "functions": sum(t.count("PPC_FUNC_IMPL(__imp__sub_") for t in texts),
+            "lines": sum(t.count("\n") for t in texts),
+        }
+        STATS_FILE.write_text(json.dumps(stats, indent=2) + "\n")
+    elif STATS_FILE.exists():
+        stats = json.loads(STATS_FILE.read_text())
+    else:
+        return None, None
+    return stats["functions"], stats["lines"]
 
 
 def git_stats():
@@ -107,31 +113,36 @@ def parse_findings():
     if not FINDINGS_LOG.exists():
         return []
     text = FINDINGS_LOG.read_text()
-    # Finding headers can wrap across several lines before the closing "---"
-    # (e.g. "--- Finding 5: symbol breakpoints are unreliable under this\n
-    # build's -O3, and the ---"); match across newlines and stop at the
-    # nearest "---", which is always the real closing delimiter since no
-    # finding title contains a literal "---".
-    headers = list(re.finditer(r"^--- (Finding \d+): (.+?) ---\s*$", text, re.MULTILINE | re.DOTALL))
-    findings = []
+    # Two header styles, both at the start of a paragraph and both able to wrap:
+    #   "--- Finding 5: title ---"             (up to Finding 114)
+    #   "Finding 130: title. First sentence"   (after it; the title is the first sentence)
+    headers = list(re.finditer(r"(?:\A|\n)[ \t]*\n(--- )?Finding (\d+): ", text))
+    findings = {}
     for i, m in enumerate(headers):
-        num = re.search(r"\d+", m.group(1)).group(0)
-        title = re.sub(r"\s+", " ", m.group(2)).strip()
-        title = title[:1].upper() + title[1:] if title else title
-        # Grab the first real sentence of the body as a one-line summary.
-        body_start = m.end()
-        body_end = headers[i + 1].start() if i + 1 < len(headers) else len(text)
-        body = text[body_start:body_end].strip()
-        body = re.sub(r"\s+", " ", body)
-        summary = body.split(". ")[0].strip()
-        if summary and not summary.endswith("."):
+        num = int(m.group(2))
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(text)
+        chunk = re.sub(r"\s+", " ", text[m.end():end]).strip()
+        title, _, body = chunk.partition(" ---" if m.group(1) else ". ")
+        title = title.strip().rstrip(".")
+        if num in findings or not title:
+            continue
+        summary = body.strip().split(". ")[0].strip()
+        if len(summary) > 220:
+            summary = summary[:220].rsplit(" ", 1)[0] + "…"
+        elif summary and summary[-1] not in ".:":
             summary += "."
-        findings.append({
+        findings[num] = {
             "num": num,
-            "title": html.escape(title),
-            "summary": html.escape(summary[:220]),
-        })
-    return findings
+            "title": html.escape(title[:1].upper() + title[1:]),
+            "summary": html.escape(summary),
+        }
+
+    # A changed header style once froze the page at Finding 114 for months
+    # without any error. Fail instead.
+    newest = max(map(int, re.findall(r"^(?:--- )?Finding (\d+): ", text, re.MULTILINE)), default=0)
+    if newest not in findings:
+        sys.exit(f"Finding {newest} is in the log but its header was not parsed")
+    return [findings[n] for n in sorted(findings)]
 
 
 def render_kpi(value, label):
@@ -154,20 +165,14 @@ def render_finding(f):
     pivotal = "PIVOTAL" in f["title"].upper() or f["title"].startswith("Root cause") or "ROOT MECHANISM" in f["title"].upper()
     cls = "finding pivotal" if pivotal else "finding"
     tag = '<span class="f-tag">pivotal</span>' if pivotal else ""
-    return (f'<div class="{cls}"><div class="f-num">{int(f["num"]):02d}</div>'
+    return (f'<div class="{cls}"><div class="f-num">{f["num"]:02d}</div>'
             f'<div><p class="f-title">{f["title"]}{tag}</p>'
             f'<p class="f-desc">{f["summary"]}</p></div></div>')
 
 
 def render_milestones(findings):
-    titles_seen = {f["num"] for f in findings}
-    current_idx = 0
-    for i, (_, marker) in enumerate(MILESTONES):
-        if marker is None:
-            continue
-        m = re.search(r"\d+", marker)
-        if m and m.group(0) in titles_seen:
-            current_idx = i
+    seen = {f["num"] for f in findings}
+    current_idx = max((i for i, (_, finding) in enumerate(MILESTONES) if finding in seen), default=0)
     total = len(MILESTONES)
     fill_pct = round(100 * (current_idx + 0.5) / total)
     stops_html = []
