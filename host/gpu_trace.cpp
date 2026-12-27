@@ -155,27 +155,43 @@ namespace
     constexpr uint32_t kOpcodeSetConstant = 0x2D;    // PM4_SET_CONSTANT
     constexpr uint32_t kOpcodeDrawIndx = 0x22;       // PM4_DRAW_INDX
     constexpr uint32_t kOpcodeDrawIndx2 = 0x36;      // PM4_DRAW_INDX_2
+    constexpr uint32_t kOpcodeEventWriteExt = 0x5A;  // PM4_EVENT_WRITE_EXT
+    constexpr uint32_t kOpcodeSetBinMaskLo = 0x60;
+    constexpr uint32_t kOpcodeSetBinMaskHi = 0x61;
+    constexpr uint32_t kOpcodeSetBinSelectLo = 0x62;
+    constexpr uint32_t kOpcodeSetBinSelectHi = 0x63;
     constexpr uint32_t kOpcodeImLoadImmediate = 0x2B;  // PM4_IM_LOAD_IMMEDIATE
 }
 
-uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t bufferAddr, uint32_t startOffsetBytes, uint32_t sizeBytes, int depth)
+void GpuCommandTracer::WriteGpuRegister(uint8_t* base, uint32_t index, uint32_t value)
 {
+    gpuState_.WriteRegister(index, value);
+    uint32_t physicalAddress = 0;
+    if (gpuState_.GetScratchWriteBack(index, physicalAddress))
+    {
+        StoreU32(base, physicalAddress | 0xA0000000u, value);
+    }
+}
+
+uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t bufferAddr, uint32_t startOffsetBytes, uint32_t sizeBytes, int depth, uint32_t ringMask)
+{
+    // The main ring wraps, also in the middle of a packet. ringMask keeps
+    // offsets inside it; indirect buffers pass all ones (Finding 201).
+    auto at = [&](uint32_t offset) { return bufferAddr + (offset & ringMask); };
     const char* indent = depth == 0 ? "" : (depth == 1 ? "  " : (depth == 2 ? "    " : "      "));
     uint32_t offsetBytes = startOffsetBytes;
     uint32_t packetsParsed = 0;
 
     while (offsetBytes + 4 <= sizeBytes)
     {
-        uint32_t header = LoadU32(base, bufferAddr + offsetBytes);
+        uint32_t header = LoadU32(base, at(offsetBytes));
         if (header == 0)
         {
-            // Confirmed live: a genuine all-zero dword decodes as a "valid" TYPE0
-            // reg=0 count=1 packet under the rules below, but real unwritten buffer
-            // memory is zero-filled and the game never actually emits that as a real
-            // packet (real no-ops use TYPE2, observed elsewhere in the same trace).
-            // Treat a zero header as the end of real data, not a packet.
-            if (logFile_) fprintf(logFile_, "%s(zero padding at offset %u, stopping)\n", indent, offsetBytes);
-            break;
+            // A zero dword is a no-op. Both kinds of buffer have an exact end
+            // (CP_RB_WPTR, or the length in the INDIRECT_BUFFER packet), so it
+            // does not mark the end of the data.
+            offsetBytes += 4;
+            continue;
         }
 
         uint32_t type = (header >> 30) & 0x3;
@@ -208,9 +224,9 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
             bool writeOneReg = (header & 0x8000) != 0;
             for (uint32_t i = 0; i < count; i++)
             {
-                uint32_t value = LoadU32(base, bufferAddr + offsetBytes + 4 + i * 4);
+                uint32_t value = LoadU32(base, at(offsetBytes + 4 + i * 4));
                 uint32_t targetIndex = writeOneReg ? baseIndex : (baseIndex + i);
-                gpuState_.WriteRegister(targetIndex, value);
+                WriteGpuRegister(base, targetIndex, value);
             }
             offsetBytes += 4 + payloadBytes;
             packetsParsed++;
@@ -225,6 +241,16 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
             if (offsetBytes + 4 + payloadBytes > sizeBytes)
             {
                 break;
+            }
+
+            // Predicated tiling: a packet with header bit 0 set only runs when the
+            // current tile (bin select) is among those it touches (bin mask).
+            if ((header & 1) != 0 && (binMask_ & binSelect_) == 0)
+            {
+                if (logFile_) fprintf(logFile_, "%sTYPE3 opcode=0x%02X count=%u skipped (other tile)\n", indent, opcode, count);
+                offsetBytes += 4 + payloadBytes;
+                packetsParsed++;
+                continue;
             }
 
             const char* name = (opcode == kOpcodeMeInit) ? " (ME_INIT)"
@@ -247,14 +273,36 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
                 // Empirically confirmed live (Finding 35): reading raw or with +0x80000000
                 // always reads zero; +0xA0000000 reads real, well-formed PM4 packet headers
                 // at every single observed target.
-                uint32_t targetAddr = LoadU32(base, bufferAddr + offsetBytes + 4) | 0xA0000000u;
-                uint32_t targetDwordCount = LoadU32(base, bufferAddr + offsetBytes + 8);
+                uint32_t targetAddr = LoadU32(base, at(offsetBytes + 4)) | 0xA0000000u;
+                uint32_t targetDwordCount = LoadU32(base, at(offsetBytes + 8));
                 if (logFile_)
                 {
                     fprintf(logFile_, "%s-> following indirect buffer at 0x%08X (%u dwords)\n",
                         indent, targetAddr, targetDwordCount);
                 }
                 ScanBuffer(ctx, base, targetAddr, 0, targetDwordCount * 4, depth + 1);
+            }
+
+            if (opcode >= kOpcodeSetBinMaskLo && opcode <= kOpcodeSetBinSelectHi && count == 1)
+            {
+                uint64_t value = LoadU32(base, at(offsetBytes + 4));
+                uint64_t& target = opcode <= kOpcodeSetBinMaskHi ? binMask_ : binSelect_;
+                bool high = opcode == kOpcodeSetBinMaskHi || opcode == kOpcodeSetBinSelectHi;
+                target = high ? (target & 0xFFFFFFFFull) | (value << 32) : (target & ~0xFFFFFFFFull) | value;
+            }
+
+            if (opcode == kOpcodeEventWriteExt && count == 2)
+            {
+                // The GPU reports the screen area the last draw covered, as six
+                // big-endian 16-bit values: min/max x and y in units of 8 pixels,
+                // then min/max z. The title derives each draw's bin mask from it.
+                // Report the whole screen, so every draw runs in every tile.
+                uint32_t address = (LoadU32(base, at(offsetBytes + 8)) & ~0x3u) | 0xA0000000u;
+                const uint16_t extents[] = { 0, 8192 >> 3, 0, 8192 >> 3, 0, 1 };
+                for (uint32_t i = 0; i < 6; i++)
+                {
+                    *reinterpret_cast<volatile uint16_t*>(base + address + i * 2) = __builtin_bswap16(extents[i]);
+                }
             }
 
             if (opcode == kOpcodeEventWriteShd && count == 3)
@@ -267,9 +315,9 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
                 // (every address observed live so far has them clear); masked off
                 // before use either way. address is a physical address, same
                 // 0xA0000000 segment-offset translation as INDIRECT_BUFFER (Finding 35).
-                uint32_t initiator = LoadU32(base, bufferAddr + offsetBytes + 4);
-                uint32_t address = (LoadU32(base, bufferAddr + offsetBytes + 8) & ~0x3u) | 0xA0000000u;
-                uint32_t value = LoadU32(base, bufferAddr + offsetBytes + 12);
+                uint32_t initiator = LoadU32(base, at(offsetBytes + 4));
+                uint32_t address = (LoadU32(base, at(offsetBytes + 8)) & ~0x3u) | 0xA0000000u;
+                uint32_t value = LoadU32(base, at(offsetBytes + 12));
                 uint32_t dataValue = (initiator & 0x80000000u) ? vblankCounter_ : value;
                 StoreU32(base, address, dataValue);
                 if (logFile_)
@@ -285,15 +333,11 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
                 // Real semantics (Xenia's ExecutePacketType3_INTERRUPT): payload is a
                 // single cpu_mask dword; real hardware dispatches one interrupt per set
                 // bit (0-5), each targeting a specific hardware thread
-                // (DispatchInterruptCallback(1, n)). This project has no per-core
-                // routing (PPC_CALL_INDIRECT_FUNC always runs on the calling thread's
-                // own ctx) -- fire once, on the GPU pump thread's own ctx (Finding 57;
-                // previously ran on whatever thread called VdSwap, before scanning moved
-                // off that synchronous path), if the mask is non-empty and a callback is
-                // registered. source=1, matching Finding 36's confirmed real convention
+                // (DispatchInterruptCallback(1, n)). All of them run here, on the GPU
+                // pump thread's own ctx (Finding 57). source=1, matching Finding 36's confirmed real convention
                 // (source=0 is the separate vblank path, still dispatched once per VdSwap
                 // in kernel_impl.cpp, on the main thread).
-                uint32_t cpuMask = LoadU32(base, bufferAddr + offsetBytes + 4);
+                uint32_t cpuMask = LoadU32(base, at(offsetBytes + 4));
                 if (cpuMask != 0 && graphicsInterruptCallback_ != 0)
                 {
                     if (logFile_)
@@ -301,9 +345,20 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
                         fprintf(logFile_, "%s-> INTERRUPT: dispatching source=1 cpuMask=0x%X\n", indent, cpuMask);
                         fflush(logFile_);
                     }
-                    ctx.r3.u64 = 1; // source
-                    ctx.r4.u64 = graphicsInterruptContext_;
-                    PPC_CALL_INDIRECT_FUNC(graphicsInterruptCallback_);
+                    // One interrupt per set bit, each on its own processor. The
+                    // handler reads the processor number from [r13+268] to
+                    // acknowledge the interrupt and to pick a worker (Finding 198).
+                    for (uint32_t cpu = 0; cpu < 6; cpu++)
+                    {
+                        if ((cpuMask & (1u << cpu)) == 0)
+                        {
+                            continue;
+                        }
+                        PPC_STORE_U8(ctx.r13.u32 + 268, cpu);
+                        ctx.r3.u64 = 1; // source
+                        ctx.r4.u64 = graphicsInterruptContext_;
+                        PPC_CALL_INDIRECT_FUNC(graphicsInterruptCallback_);
+                    }
                 }
             }
 
@@ -316,7 +371,7 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
                 // cases) is skipped entirely rather than guessed at --
                 // matches this project's established posture toward
                 // unparsed data.
-                uint32_t offsetType = LoadU32(base, bufferAddr + offsetBytes + 4);
+                uint32_t offsetType = LoadU32(base, at(offsetBytes + 4));
                 uint32_t subIndex = offsetType & 0x7FF;
                 uint32_t subType = (offsetType >> 16) & 0xFF;
                 uint32_t baseRegister = 0;
@@ -334,8 +389,8 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
                 {
                     for (uint32_t i = 0; i < count - 1; i++)
                     {
-                        uint32_t value = LoadU32(base, bufferAddr + offsetBytes + 8 + i * 4);
-                        gpuState_.WriteRegister(baseRegister + i, value);
+                        uint32_t value = LoadU32(base, at(offsetBytes + 8 + i * 4));
+                        WriteGpuRegister(base, baseRegister + i, value);
                     }
                     if (logFile_)
                     {
@@ -362,7 +417,7 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
                 // alone would populate this register was wrong -- live
                 // data showed 49 real DRAW_INDX_2 packets and zero TYPE0
                 // writes to this register).
-                uint32_t drawInitiatorValue = LoadU32(base, bufferAddr + offsetBytes + 4);
+                uint32_t drawInitiatorValue = LoadU32(base, at(offsetBytes + 4));
                 gpuState_.WriteRegister(GpuRegisterState::kDrawInitiatorRegister, drawInitiatorValue);
 
                 DrawInitiator di = gpuState_.GetDrawInitiator();
@@ -437,8 +492,8 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
                             // (Xenia's ExecutePacketType3Draw). VGT_DMA_BASE
                             // is already a byte address (unlike the fetch
                             // constant's dword-granular address field).
-                            uint32_t dmaBase = LoadU32(base, bufferAddr + offsetBytes + 8);
-                            uint32_t dmaSizeValue = LoadU32(base, bufferAddr + offsetBytes + 12);
+                            uint32_t dmaBase = LoadU32(base, at(offsetBytes + 8));
+                            uint32_t dmaSizeValue = LoadU32(base, at(offsetBytes + 12));
                             uint32_t numWords = dmaSizeValue & 0xFFFFFF;
                             uint32_t indexWidthBytes = indexIs32Bit ? 4 : 2;
                             uint32_t indexByteAddr = dmaBase | 0xA0000000u;
@@ -632,7 +687,7 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
             {
                 // DRAW_INDX has a leading viz-query-condition dword before
                 // the draw initiator (Xenia's ExecutePacketType3_DRAW_INDX).
-                uint32_t drawInitiatorValue = LoadU32(base, bufferAddr + offsetBytes + 8);
+                uint32_t drawInitiatorValue = LoadU32(base, at(offsetBytes + 8));
                 gpuState_.WriteRegister(GpuRegisterState::kDrawInitiatorRegister, drawInitiatorValue);
             }
             else if (opcode == kOpcodeImLoadImmediate && count >= 2)
@@ -644,8 +699,8 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
                 // big-endian microcode dwords embedded directly in the
                 // packet -- byte-swapped here the same way every other PM4
                 // dword in this file already is.
-                uint32_t shaderTypeValue = LoadU32(base, bufferAddr + offsetBytes + 4);
-                uint32_t startSizeValue = LoadU32(base, bufferAddr + offsetBytes + 8);
+                uint32_t shaderTypeValue = LoadU32(base, at(offsetBytes + 4));
+                uint32_t startSizeValue = LoadU32(base, at(offsetBytes + 8));
                 uint32_t start = startSizeValue >> 16;
                 uint32_t sizeDwords = startSizeValue & 0xFFFF;
 
@@ -666,7 +721,7 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
                     std::vector<uint32_t> microcodeDwords(sizeDwords);
                     for (uint32_t i = 0; i < sizeDwords; i++)
                     {
-                        microcodeDwords[i] = LoadU32(base, bufferAddr + offsetBytes + 12 + i * 4);
+                        microcodeDwords[i] = LoadU32(base, at(offsetBytes + 12 + i * 4));
                     }
                     DecodedShaderProgram program = DecodeShaderMicrocode(microcodeDwords.data(), sizeDwords, (int)shaderTypeValue);
                     if (logFile_)
@@ -727,7 +782,7 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
             uint32_t dumpBytes = (sizeBytes - offsetBytes < 64) ? (sizeBytes - offsetBytes) : 64;
             for (uint32_t i = 0; i < dumpBytes; i += 4)
             {
-                fprintf(logFile_, " %08X", LoadU32(base, bufferAddr + offsetBytes + i));
+                fprintf(logFile_, " %08X", LoadU32(base, at(offsetBytes + i)));
             }
             fprintf(logFile_, "\n");
         }
@@ -740,25 +795,6 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
     }
 
     return offsetBytes;
-}
-
-void GpuCommandTracer::RegisterSystemCommandBuffer(uint32_t addr, uint32_t size)
-{
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (systemCmdBufAddr_ != 0)
-    {
-        return; // one real allocation for the whole run, same as VdGetSystemCommandBuffer's own once-only bump alloc
-    }
-    systemCmdBufAddr_ = addr;
-    systemCmdBufSize_ = size;
-    systemCmdBufLastOffset_ = 0;
-
-    EnsureLogOpen();
-    if (logFile_)
-    {
-        fprintf(logFile_, "[init] system command buffer base=0x%08X size=%u bytes\n", addr, size);
-        fflush(logFile_);
-    }
 }
 
 // Finding 57: called from the dedicated GPU pump thread (host/main.cpp), on a
@@ -775,111 +811,33 @@ void GpuCommandTracer::ScanAndTraceFrame(PPCContext& ctx, uint8_t* base)
     frameCounter_++;
     vblankCounter_++;
 
-    if (logFile_)
+    // Everything between the last position and CP_RB_WPTR is new. The write
+    // pointer is smaller than the last position once the ring has wrapped.
+    uint32_t newOffset = lastParsedOffset_;
+    if (wptrObserved_ && ringBufferSize_ != 0)
     {
-        fprintf(logFile_, "--- frame %u (starting offset %u) ---\n", frameCounter_, lastParsedOffset_);
-    }
-
-    // Finding 66: prefer the real CP_RB_WPTR doorbell (polled by the caller into
-    // ObserveWritePointer) over the full ring size as the scan's upper bound, when it's
-    // available and makes sense as one. This doesn't change what a well-formed run looks
-    // like (the zero-byte heuristic still stops exactly where WPTR says content ends,
-    // since that's where real content actually ends) -- what it changes is a run where the
-    // two disagree, which is now visible in gpu_trace.log instead of silently trusting
-    // whichever one runs first.
-    //
-    // Finding 68: a wptrBytes < lastParsedOffset_ disagreement is real ring wraparound,
-    // confirmed live -- a 60-minute run reached lastParsedOffset_ = 131068 (the exact
-    // historical plateau from Findings 43/44 onward) while CP_RB_WPTR reported 53732,
-    // i.e. the real write pointer had already wrapped back near the start while this
-    // project's scanner, which only ever treated the ring as a flat buffer capped at
-    // ringBufferSize_, sat stuck 4 bytes from the physical end with nowhere left to go.
-    // Finding 62 looked for wraparound once already and found only stale garbage at
-    // offset 0 -- that was before any real wrap had happened yet (a premature check, not
-    // a disproof); this time the drop in a live-polled hardware register is the
-    // confirmation Finding 62 didn't have.
-    uint32_t scanBound = ringBufferSize_;
-    bool wrapPending = false;
-    uint32_t wrapTargetBytes = 0;
-    if (wptrObserved_)
-    {
-        uint64_t wptrBytes = static_cast<uint64_t>(lastWptrDwords_) * 4;
-        if (wptrBytes >= lastParsedOffset_ && wptrBytes <= ringBufferSize_)
+        uint32_t ringMask = ringBufferSize_ - 1;
+        uint32_t end = (lastWptrDwords_ * 4) & ringMask;
+        if (end < lastParsedOffset_)
         {
-            scanBound = static_cast<uint32_t>(wptrBytes);
+            end += ringBufferSize_;
         }
-        else if (wptrBytes < lastParsedOffset_)
+        if (end != lastParsedOffset_)
         {
-            wrapPending = true;
-            wrapTargetBytes = static_cast<uint32_t>(wptrBytes);
+            if (logFile_) fprintf(logFile_, "--- frame %u (starting offset %u) ---\n", frameCounter_, lastParsedOffset_);
+            newOffset = ScanBuffer(ctx, base, ringBufferBase_, lastParsedOffset_, end, 0, ringMask) & ringMask;
             if (logFile_)
             {
-                fprintf(logFile_, "(CP_RB_WPTR=%u bytes is behind already-parsed offset=%u bytes -- real "
-                    "wraparound, will finish this frame's tail then resume scanning from offset 0)\n",
-                    wrapTargetBytes, lastParsedOffset_);
+                fprintf(logFile_, "--- frame %u done ---\n", frameCounter_);
+                fflush(logFile_);
             }
         }
     }
 
-    uint32_t startOffsetThisFrame = lastParsedOffset_;
-    uint32_t newOffset = ScanBuffer(ctx, base, ringBufferBase_, lastParsedOffset_, scanBound, 0);
-
-    // Bug (live-caught, same session): originally required newOffset >= scanBound to call
-    // the tail "exhausted", but the zero-byte heuristic stops at the first unwritten dword
-    // -- which is always at or before scanBound, never past it -- so that never actually
-    // fires once scanBound is the ring's physical end (131072) and the real trailing
-    // padding starts 4 bytes earlier (131068). Confirmed live: this hung in an identical
-    // "wraparound pending" loop every single frame, forever, never following the wrap.
-    // The real, correct exhaustion signal is simpler: no new packets were parsed out of
-    // the tail this frame (newOffset == startOffsetThisFrame). Real content still pending
-    // in the tail makes real progress and this naturally won't fire until it's genuinely
-    // used up, same as intended.
-    if (wrapPending && newOffset == startOffsetThisFrame)
-    {
-        // The tail up to the physical end of the ring is exhausted (the normal case --
-        // real hardware doesn't leave a dangling unconsumed tail across a wrap either).
-        // Follow the real write pointer back around to the start, same as any circular
-        // buffer consumer would.
-        if (logFile_)
-        {
-            fprintf(logFile_, "--- wrapped: resuming scan at offset 0 (target %u bytes) ---\n", wrapTargetBytes);
-        }
-        newOffset = ScanBuffer(ctx, base, ringBufferBase_, 0, wrapTargetBytes, 0);
-    }
-
-    if (logFile_)
-    {
-        fprintf(logFile_, "--- frame %u done ---\n", frameCounter_);
-        fflush(logFile_);
-    }
-
     lastParsedOffset_ = newOffset;
 
-    // Real second buffer (Finding 38) -- scanned the same way as the main ring, right
-    // after it, once per pump iteration (Finding 57). Resumes from where the last scan
-    // left off, same incremental pattern as the main ring's lastParsedOffset_.
-    if (systemCmdBufAddr_ != 0)
-    {
-        if (logFile_)
-        {
-            fprintf(logFile_, "--- system command buffer (starting offset %u) ---\n", systemCmdBufLastOffset_);
-        }
-        uint32_t systemNewOffset = ScanBuffer(ctx, base, systemCmdBufAddr_, systemCmdBufLastOffset_, systemCmdBufSize_, 0);
-        if (logFile_)
-        {
-            fprintf(logFile_, "--- system command buffer done ---\n");
-            fflush(logFile_);
-        }
-        systemCmdBufLastOffset_ = systemNewOffset;
-    }
-
     // Real semantics: the GPU writes its "consumed up to here" read pointer so the CPU
-    // knows how much ring space is free. There's no real GPU, so report "caught up to
-    // everything we just parsed" every frame -- this is what keeps the game from ever
-    // blocking waiting for a completion signal that would otherwise never come (the
-    // exact shape of bug Phase 3H fixed for APC delivery). Units are dwords, matching
-    // real CP_RB_RPTR/CP_RB_WPTR register convention -- not independently verified,
-    // flagged here as a starting point.
+    // knows how much ring space is free. Units are dwords, like CP_RB_WPTR.
     if (rptrWriteBackAddr_ != 0)
     {
         StoreU32(base, rptrWriteBackAddr_, newOffset / 4);

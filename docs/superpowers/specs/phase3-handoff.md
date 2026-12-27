@@ -5,7 +5,7 @@ Paste this into a new session started in the repo, or ask it to read this file.
 ## Read first
 
 1. `docs/superpowers/specs/phase3-status-summary.md`
-2. `docs/superpowers/specs/phase3-past-loading-screen-investigation.txt`, Findings 191-196
+2. `docs/superpowers/specs/phase3-past-loading-screen-investigation.txt`, Findings 191-204
 
 ## Working with the project
 
@@ -13,8 +13,8 @@ Paste this into a new session started in the repo, or ask it to read this file.
 - Run: `./build/BigBumpinHost --window --seconds 35` (the default is 10 seconds).
 - Never edit `private/ppc` by hand. Change the tools, `patches/` or `config/`, then
   run `tools/regenerate_ppc.sh` (10 s; a full rebuild takes 40 s).
-- For temporary probes, override a guest function in `host/game_overrides.cpp` and
-  call its `__imp__` version. This needs no change to generated code.
+- For temporary probes, define a guest function (`sub_XXXXXXXX`) in any host file and
+  call its `__imp__` version from it. This needs no change to generated code.
 - `sample <pid> 1` shows every guest thread's call stack.
 - `timeout` is not installed on this Mac. lldb conditional breakpoints with
   `*(unsigned int*)$x0` do not fire here.
@@ -23,10 +23,11 @@ Paste this into a new session started in the repo, or ask it to read this file.
   `python3 tools/generate_progress_dashboard.py` before a commit that changes the
   generated code: it updates `docs/recomp_stats.json`. New stages go in `MILESTONES`.
 
-## The next question
+## The next step
 
-The game presents frames for the whole run, but `CP_RB_WPTR` last moves at 4.0 s
-(Finding 196). Find out why. Start with the overrides in `host/game_overrides.cpp`.
+Draw the videos. The commands now arrive (Findings 198-204), and
+`gpu_trace.log` shows them. The status summary lists what the renderer lacks. Start
+with the pixel shader that converts the three video planes to RGB.
 
 ## Do not
 

@@ -58,3 +58,18 @@ VertexFetchConstant GpuRegisterState::GetVertexFetchConstant(uint32_t slot) cons
     result.size = (dword1 >> 2) & 0xFFFFFF;
     return result;
 }
+
+bool GpuRegisterState::GetScratchWriteBack(uint32_t index, uint32_t& physicalAddress) const
+{
+    if (index < kScratchReg0 || index >= kScratchReg0 + kScratchRegCount)
+    {
+        return false;
+    }
+    uint32_t scratchIndex = index - kScratchReg0;
+    if ((regs_[kScratchUmskRegister] & (1u << scratchIndex)) == 0)
+    {
+        return false;
+    }
+    physicalAddress = regs_[kScratchAddrRegister] + scratchIndex * 4;
+    return true;
+}

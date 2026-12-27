@@ -58,6 +58,17 @@ public:
     static constexpr uint32_t kVertexFetchConstantSlotCount = 96;
     VertexFetchConstant GetVertexFetchConstant(uint32_t slot) const;
 
+    // Real hardware mirrors SCRATCH_REG0-7 to memory: a write to register n
+    // also stores the value at SCRATCH_ADDR + n * 4 when bit n of
+    // SCRATCH_UMSK is set. The title passes its interrupt callback and
+    // argument this way (Finding 198). Returns true and the physical
+    // address when a write to `index` has to be mirrored.
+    static constexpr uint32_t kScratchUmskRegister = 0x01DC;
+    static constexpr uint32_t kScratchAddrRegister = 0x01DD;
+    static constexpr uint32_t kScratchReg0 = 0x0578;
+    static constexpr uint32_t kScratchRegCount = 8;
+    bool GetScratchWriteBack(uint32_t index, uint32_t& physicalAddress) const;
+
 private:
     uint32_t regs_[kRegisterCount] = {};
     mutable bool loggedOutOfRange_ = false;

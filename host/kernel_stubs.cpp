@@ -33,18 +33,6 @@ PPC_FUNC(__imp__KeLockL2)
     ctx.r3.u64 = 0;
 }
 
-PPC_FUNC(__imp__KeReleaseSemaphore)
-{
-    HostPrintln("[stub] KeReleaseSemaphore(r3=0x{:X}, r4=0x{:X}, r5=0x{:X}, r6=0x{:X})", ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64);
-    ctx.r3.u64 = 0;
-}
-
-PPC_FUNC(__imp__KeResetEvent)
-{
-    HostPrintln("[stub] KeResetEvent(r3=0x{:X}, r4=0x{:X}, r5=0x{:X}, r6=0x{:X})", ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64);
-    ctx.r3.u64 = 0;
-}
-
 PPC_FUNC(__imp__KeTlsFree)
 {
     HostPrintln("[stub] KeTlsFree(r3=0x{:X}, r4=0x{:X}, r5=0x{:X}, r6=0x{:X})", ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64);
@@ -54,18 +42,6 @@ PPC_FUNC(__imp__KeTlsFree)
 PPC_FUNC(__imp__KeUnlockL2)
 {
     HostPrintln("[stub] KeUnlockL2(r3=0x{:X}, r4=0x{:X}, r5=0x{:X}, r6=0x{:X})", ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64);
-    ctx.r3.u64 = 0;
-}
-
-PPC_FUNC(__imp__KeWaitForMultipleObjects)
-{
-    HostPrintln("[stub] KeWaitForMultipleObjects(r3=0x{:X}, r4=0x{:X}, r5=0x{:X}, r6=0x{:X})", ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64);
-    ctx.r3.u64 = 0;
-}
-
-PPC_FUNC(__imp__MmFreePhysicalMemory)
-{
-    HostPrintln("[stub] MmFreePhysicalMemory(r3=0x{:X}, r4=0x{:X}, r5=0x{:X}, r6=0x{:X})", ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64);
     ctx.r3.u64 = 0;
 }
 

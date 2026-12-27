@@ -16,7 +16,9 @@
 #include <cstring>
 #include <future>
 #include <string>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <thread>
 #include <vector>
 
@@ -38,6 +40,34 @@ constexpr uint32_t kGpuRegisterBase = 0x7FC80000;
 // (GpuCommandTracer::ScanBuffer). See gpu_trace.cpp's ObserveWritePointer.
 constexpr uint32_t kCpRbWptrRegAddr = kGpuRegisterBase + 0x1C5 * 4;
 
+// The console shows its 512 MB of physical memory in several address windows.
+// The title allocates in the one at 0xA0000000 and reads its tile command lists
+// back through the one at 0xC0000000, so both must be the same pages (Finding
+// 200). The 0xE0000000 window is offset by one 4 KB page, which a 16 KB-page
+// host cannot map; no allocation is handed out there.
+static void MapPhysicalMemoryWindows(uint8_t* base)
+{
+    constexpr size_t kPhysicalSize = 0x20000000;
+    const std::string name = "/bigbumpin." + std::to_string(getpid());
+    int fd = shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    bool ok = fd >= 0;
+    if (ok)
+    {
+        shm_unlink(name.c_str());
+        ok = ftruncate(fd, kPhysicalSize) == 0;
+        for (uint32_t window : { 0xA0000000u, 0xC0000000u })
+        {
+            ok = ok && mmap(base + window, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED;
+        }
+        close(fd);
+    }
+    if (!ok)
+    {
+        fprintf(stderr, "Failed to map guest physical memory: %s\n", strerror(errno));
+        std::exit(1);
+    }
+}
+
 static uint8_t* SetupMemoryImage(const char* xexPath)
 {
     void* mem = mmap(nullptr, PPC_MEMORY_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -47,6 +77,7 @@ static uint8_t* SetupMemoryImage(const char* xexPath)
         std::exit(1);
     }
     uint8_t* base = static_cast<uint8_t*>(mem);
+    MapPhysicalMemoryWindows(base);
 
     const auto file = LoadFile(xexPath);
     if (file.empty())
@@ -211,11 +242,22 @@ int main(int argc, char** argv)
     {
         PPCContext pumpCtx{};
         pumpCtx.r1.u64 = kGpuPumpStackBase + kGpuPumpStackSize - 0x10;
-        pumpCtx.r13.u64 = 0x82670000; // same small-data-area base as the main context
+        // Private copy of the small-data area, at the low end of the pump
+        // stack: PM4_INTERRUPT writes the interrupted processor's number
+        // into it, which must not leak into the main thread (Finding 198).
+        constexpr uint32_t kSmallDataBase = 0x82670000;
+        constexpr uint32_t kSmallDataHalf = 0x8000;
+        pumpCtx.r13.u64 = kGpuPumpStackBase + kSmallDataHalf;
+        bool smallDataCopied = false;
         while (true)
         {
             if (g_gpuTracer.HasRingBuffer())
             {
+                if (!smallDataCopied)
+                {
+                    std::memcpy(base + kGpuPumpStackBase, base + kSmallDataBase - kSmallDataHalf, kSmallDataHalf * 2);
+                    smallDataCopied = true;
+                }
                 // Finding 66: poll the real CP_RB_WPTR doorbell register every tick,
                 // same cadence as the scan itself. See kCpRbWptrRegAddr's comment above.
                 g_gpuTracer.ObserveWritePointer(PPC_LOAD_U32(kCpRbWptrRegAddr));

@@ -17,13 +17,6 @@ public:
     void SetRptrWriteBackAddr(uint32_t addr);
     void SetIdentifierAddr(uint32_t addr);
     void SetGraphicsInterruptCallback(uint32_t callback, uint32_t context);
-    // Real second buffer (Finding 38): a dedicated worker thread (entry 0x820C8D28)
-    // builds real PM4 packets (confirmed: sub_820C4678 hand-constructs a real
-    // EVENT_WRITE_SHD header) into this buffer, independent of the main ring buffer,
-    // which is why the main ring goes quiet after frame 2 while real GPU-adjacent work
-    // keeps happening. addr/size are already known host-side (VdGetSystemCommandBuffer
-    // owns this allocation) -- just needs to be scanned the same way as the main ring.
-    void RegisterSystemCommandBuffer(uint32_t addr, uint32_t size);
     // Finding 66: real hardware/Xenia's CP_RB_WPTR MMIO register write is the
     // authoritative "CPU has produced real content up to here" doorbell -- this
     // project's GPU register block is untrapped plain memory (host/main.cpp), so a
@@ -73,7 +66,11 @@ private:
     // invoke the registered graphics interrupt callback for real, matching real hardware
     // (Xenia's ExecutePacketType3_INTERRUPT), instead of only the synthetic per-VdSwap
     // vblank firing.
-    uint32_t ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t bufferAddr, uint32_t startOffsetBytes, uint32_t sizeBytes, int depth);
+    uint32_t ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t bufferAddr, uint32_t startOffsetBytes, uint32_t sizeBytes, int depth, uint32_t ringMask = 0xFFFFFFFFu);
+
+    // Register write from the command stream, including the memory side
+    // effect of the scratch registers.
+    void WriteGpuRegister(uint8_t* base, uint32_t index, uint32_t value);
 
     GpuRegisterState gpuState_;
     FrameDrawList frameDrawList_;
@@ -87,9 +84,9 @@ private:
     uint32_t lastParsedOffset_ = 0;
     uint32_t frameCounter_ = 0;
     uint32_t vblankCounter_ = 0;
-    uint32_t systemCmdBufAddr_ = 0;
-    uint32_t systemCmdBufSize_ = 0;
-    uint32_t systemCmdBufLastOffset_ = 0;
+    // Predicated tiling state, set by the SET_BIN_* packets.
+    uint64_t binMask_ = 0xFFFFFFFFull;
+    uint64_t binSelect_ = 0xFFFFFFFFull;
     // Finding 66: last CP_RB_WPTR value polled from the GPU register block, in dwords
     // (matches the real hardware register's units, and this project's own newOffset/4
     // rptr writeback units). wptrObserved_ distinguishes "never written" from a real 0.

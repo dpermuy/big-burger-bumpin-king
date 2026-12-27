@@ -35,6 +35,7 @@ MILESTONES = [
     ("All boot\npackages loaded", 193),
     ("Intro videos\ndecoded", 195),
     ("Press Start\nvideo reached", 195),
+    ("Video draws\nsubmitted", 204),
     ("Videos and\nmenu on screen", None),
     ("In game", None),
 ]

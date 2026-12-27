@@ -9975,3 +9975,57 @@ Next: find why the ring is no longer kicked while the frame loop runs. Check fir
 whether the overrides in host/game_overrides.cpp (Findings 61, 63, 102) are still
 needed. They were written to work around waits seen before Findings 191-195, so
 they may now be wrong.
+
+Finding 197: Finding 196 was a regression from Finding 195. VdSwap reset the
+counter at device+10868 through a hardcoded device address, and the heap fix moved
+the device. Using the registered interrupt context as the device address made
+submission continue, but every submitted draw was still only a clear. The video
+quads never reached the ring, because the game records them for predicated tiling
+and replays them from a worker thread. Findings 198-203 make that replay work.
+
+Finding 198: the GPU's scratch registers were not mirrored to memory. The game puts
+a callback and its argument in SCRATCH_REG4 and 5 (0x057C, 0x057D) and then raises
+PM4_INTERRUPT. The GPU copies those registers to SCRATCH_ADDR, and the handler
+`sub_820B5160` reads them there. This is the callback slot at *([device+10772]+16)
+that an earlier comment said nothing ever fills. The handler also reads the number
+of the interrupted processor from [r13+268], which PM4_INTERRUPT now sets, on a
+private copy of the small-data area. Test: tests/gpu_state_test.cpp.
+
+Finding 199: kernel events did nothing. KeSetEvent was a no-op and
+KeWaitForSingleObject always timed out, so the tiling worker (`sub_820C8D28`) never
+woke. Events, semaphores and multi-object waits now use the dispatcher objects in
+guest memory (type at +0, signal state at +4).
+
+Finding 200: physical memory was visible at 0xA0000000 only. The worker reads its
+command list through the window at 0xC0000000, which held zeros, and it crashed on
+the resulting address. Both windows now map the same pages (host/main.cpp).
+
+Finding 201: the packet scanner could not follow the replayed stream. It now wraps
+inside a packet at the end of the ring, skips predicated packets that belong to
+another tile (SET_BIN_MASK, SET_BIN_SELECT), treats a zero dword as a no-op, and
+answers EVENT_WRITE_EXT (0x5A). The answer is always "the whole screen", so every
+draw runs in every tile: slower than needed, but correct.
+
+Finding 202: the remaining workarounds were wrong and are gone. device+10868 counts
+command lists handed to the tiling worker. Clearing it on every swap let the main
+thread and the worker write to the ring at the same time: thread samples of two runs
+show both inside the ring writer. One run froze in the middle of the ring; four froze
+at its end, which Finding 203 explains on its own. The overrides of Findings 61, 63 and 102 make no difference any more
+(two runs with and two without, same result), so host/game_overrides.cpp is removed.
+
+Finding 203: the GPU's read pointer was stored at an unconverted physical address.
+The game always read 0, so each time the ring wrapped it waited for its own hang
+timeout.
+
+Finding 204: guest memory was never freed, and virtual allocations used up the
+physical window. The game ran out after 26 s. host/guest_heap.h now manages
+separate virtual (0x40000000) and physical (0xA0000000) ranges, and
+MmFreePhysicalMemory and MEM_RELEASE work. Test: tests/guest_heap_test.cpp.
+
+Result of Findings 198-204, 50 s, windowed and headless: the game submits GPU
+commands for the whole run, with about 17,450 DRAW_INDX packets where there were
+none, and no refused indirect calls. The decoded frames were checked by dumping the
+decoder's output: they show the real intro video.
+
+Next: draw them. The renderer does not handle DRAW_INDX, IM_LOAD (0x27),
+LOAD_ALU_CONSTANT (0x2F), textures, or shaders beyond a plain copy.

@@ -23,6 +23,12 @@ add_test(NAME XdvdfsLookup COMMAND XdvdfsLookupTest
     "${CMAKE_CURRENT_SOURCE_DIR}/Big Bumpin' (USA).iso" "${CMAKE_CURRENT_SOURCE_DIR}/private/extracted")
 set_tests_properties(XdvdfsLookup PROPERTIES SKIP_RETURN_CODE 77)
 
+add_executable(GpuStateTest tests/gpu_state_test.cpp host/gpu_state.cpp)
+add_test(NAME GpuState COMMAND GpuStateTest)
+
+add_executable(GuestHeapTest tests/guest_heap_test.cpp)
+add_test(NAME GuestHeap COMMAND GuestHeapTest)
+
 file(GLOB BIGBUMPIN_PPC_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/private/ppc/*.cpp")
 
 if(BIGBUMPIN_PPC_SOURCES)
@@ -41,7 +47,7 @@ if(BIGBUMPIN_PPC_SOURCES)
     # for all of this generated PPC code.
     target_compile_options(BigBumpinPPC PRIVATE -Wno-unused-label -Wno-unused-variable -fno-finite-loops)
 
-    add_executable(BigBumpinHost host/main.cpp host/kernel_stubs.cpp host/kernel_impl.cpp host/xdvdfs.cpp host/gpu_trace.cpp host/gpu_state.cpp host/gpu_draw_list.cpp host/shader_decode.cpp host/shader_translate.cpp host/game_overrides.cpp host/renderer_metal.mm)
+    add_executable(BigBumpinHost host/main.cpp host/kernel_stubs.cpp host/kernel_impl.cpp host/xdvdfs.cpp host/gpu_trace.cpp host/gpu_state.cpp host/gpu_draw_list.cpp host/shader_decode.cpp host/shader_translate.cpp host/renderer_metal.mm)
     target_link_libraries(BigBumpinHost PRIVATE BigBumpinPPC XenonUtils fmt::fmt "-framework Metal" "-framework MetalKit" "-framework Cocoa" "-framework QuartzCore")
     set_source_files_properties(host/renderer_metal.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 

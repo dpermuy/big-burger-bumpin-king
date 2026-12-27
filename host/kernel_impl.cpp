@@ -4,6 +4,7 @@
 #include "host_print.h"
 #include "xdvdfs.h"
 #include "gpu_trace.h"
+#include "guest_heap.h"
 #include "renderer_metal.h"
 
 #include <algorithm>
@@ -177,30 +178,32 @@ PPC_FUNC(__imp__XexCheckExecutablePrivilege)
     ctx.r3.u64 = 1;
 }
 
-constexpr uint32_t kBumpAllocatorStart = 0xA0000000;
-static uint32_t g_bumpAllocatorNext = kBumpAllocatorStart;
+// Virtual and physical memory are separate, as on the console: physical memory
+// is one 512 MB window, shown again at 0xC0000000 (host/main.cpp), and only it
+// is visible to the GPU. Both are guarded by g_stateMutex.
+constexpr uint32_t kVirtualStart = 0x40000000;
+constexpr uint32_t kVirtualEnd = 0x7F000000;
+constexpr uint32_t kPhysicalStart = 0xA0000000;
+constexpr uint32_t kPhysicalEnd = 0xC0000000;
+static GuestHeap g_virtualHeap(kVirtualStart, kVirtualEnd);
+static GuestHeap g_physicalHeap(kPhysicalStart, kPhysicalEnd);
 
-// Confirmed live (phase3 spec, Finding 45) that a host-side buffered-stream read
-// (XdvdfsImage::ReadBytes, via std::istream::read -> memmove) can write a handful of
-// bytes past its destination buffer's nominal end -- real file-streaming code reading in
-// fixed chunks against a buffer boundary that doesn't land on a chunk boundary, not a
-// sizing bug in any single allocation (every real MmAllocatePhysicalMemoryEx request
-// observed is a small, legitimate size well under the 64 KiB granularity already given).
-// That overrun previously corrupted whatever allocation happened to be packed immediately
-// next in the shared, gapless g_bumpAllocatorNext sequence (a 96-byte GPU-tracking object
-// landing right at the prior allocation's exact boundary) with raw file bytes, via a
-// memmove that never goes through a PPC store instruction -- invisible to any PPC-level
-// store watching. Moving physical-pool allocations to an entirely separate, distant base
-// was tried first and reintroduced Finding 34's original symptom (indirect GPU command
-// buffers reading all-zero again) -- the game's own internal address bookkeeping depends
-// on allocations landing in a consistent relative position, not just having a valid
-// individual address. Fixed instead with a small fixed gap after every allocation from
-// the shared allocator, large enough to absorb this class of small stream-buffer overrun
-// while preserving the original relative address layout.
-constexpr uint32_t kBumpAllocatorGap = 0x1000; // 4 KiB safety margin between allocations
+// For allocations the host itself cannot do without.
+static uint32_t AllocateOrExit(GuestHeap& heap, uint32_t size)
+{
+    uint32_t address = heap.Allocate(size);
+    if (address == 0)
+    {
+        fprintf(stderr, "[kernel] out of guest memory: %u bytes\n", size);
+        std::_Exit(3);
+    }
+    return address;
+}
 
 constexpr uint32_t kMemCommit = 0x1000;
 constexpr uint32_t kMemDecommit = 0x4000;
+constexpr uint32_t kMemRelease = 0x8000;
+constexpr uint32_t kStatusNoMemory = 0xC0000017;
 constexpr uint32_t kPageSize = 0x1000;
 
 PPC_FUNC(__imp__NtAllocateVirtualMemory)
@@ -216,7 +219,7 @@ PPC_FUNC(__imp__NtAllocateVirtualMemory)
     // ranges (Finding 195). All guest memory is already backed, so there is
     // nothing else to do.
     uint32_t requestedBase = PPC_LOAD_U32(baseAddressPtr);
-    if (requestedBase >= kBumpAllocatorStart && (allocationType & kMemCommit) != 0)
+    if (requestedBase >= kVirtualStart && requestedBase < kVirtualEnd && (allocationType & kMemCommit) != 0)
     {
         uint32_t start = requestedBase & ~(kPageSize - 1);
         uint32_t end = (requestedBase + regionSize + (kPageSize - 1)) & ~(kPageSize - 1);
@@ -232,8 +235,13 @@ PPC_FUNC(__imp__NtAllocateVirtualMemory)
     uint32_t allocatedAddress;
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
-        allocatedAddress = g_bumpAllocatorNext;
-        g_bumpAllocatorNext += alignedSize + kBumpAllocatorGap;
+        allocatedAddress = g_virtualHeap.Allocate(alignedSize, kAllocGranularity);
+    }
+    if (allocatedAddress == 0)
+    {
+        HostPrintln("[kernel] NtAllocateVirtualMemory: no room for {} bytes", alignedSize);
+        ctx.r3.u64 = kStatusNoMemory;
+        return;
     }
 
     PPC_STORE_U32(baseAddressPtr, allocatedAddress);
@@ -252,9 +260,19 @@ PPC_FUNC(__imp__NtFreeVirtualMemory)
     uint32_t address = PPC_LOAD_U32(baseAddressPtr);
     uint32_t regionSize = PPC_LOAD_U32(regionSizePtr);
 
-    // Decommitted pages must read as zero when the heap commits them again.
-    // Released ranges need nothing: the bump allocator never reuses them.
-    if (address >= kBumpAllocatorStart && (freeType & kMemDecommit) != 0 && regionSize != 0)
+    // Memory must read as zero when it is committed or allocated again.
+    if ((freeType & kMemRelease) != 0)
+    {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        uint32_t size = g_virtualHeap.Free(address);
+        std::memset(base + address, 0, size);
+        if (size == 0)
+        {
+            HostPrintln("[kernel] NtFreeVirtualMemory: 0x{:X} is not an allocation", address);
+        }
+        PPC_STORE_U32(regionSizePtr, size);
+    }
+    else if (address >= kVirtualStart && address < kVirtualEnd && (freeType & kMemDecommit) != 0 && regionSize != 0)
     {
         uint32_t start = address & ~(kPageSize - 1);
         uint32_t end = (address + regionSize + (kPageSize - 1)) & ~(kPageSize - 1);
@@ -1090,18 +1108,26 @@ PPC_FUNC(__imp__MmAllocatePhysicalMemoryEx)
     uint32_t allocatedAddress;
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
-        allocatedAddress = g_bumpAllocatorNext;
-        if (alignment != 0 && (alignment & (alignment - 1)) == 0 && alignment > 1)
-        {
-            allocatedAddress = (allocatedAddress + alignment - 1) & ~(alignment - 1);
-        }
-        g_bumpAllocatorNext = allocatedAddress + alignedSize + kBumpAllocatorGap;
+        bool validAlignment = alignment > kPageSize && (alignment & (alignment - 1)) == 0;
+        allocatedAddress = g_physicalHeap.Allocate(alignedSize, validAlignment ? alignment : kPageSize);
     }
 
     HostPrintln("[kernel] MmAllocatePhysicalMemoryEx: flags=0x{:X} size=0x{:X} protect=0x{:X} align=0x{:X} -> {} bytes at 0x{:X}",
         (uint32_t)ctx.r3.u64, requestedSize, (uint32_t)ctx.r5.u64, alignment, alignedSize, allocatedAddress);
 
-    ctx.r3.u64 = allocatedAddress; // Mm* functions return the address directly, not a status code
+    ctx.r3.u64 = allocatedAddress; // Mm* functions return the address directly (0 on failure), not a status code
+}
+
+PPC_FUNC(__imp__MmFreePhysicalMemory)
+{
+    uint32_t address = ctx.r4.u32;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    uint32_t size = g_physicalHeap.Free(address);
+    std::memset(base + address, 0, size);
+    if (size == 0)
+    {
+        HostPrintln("[kernel] MmFreePhysicalMemory: 0x{:X} is not an allocation", address);
+    }
 }
 
 PPC_FUNC(__imp__KeDelayExecutionThread)
@@ -1336,11 +1362,6 @@ PPC_FUNC(__imp__KeResumeThread)
     ctx.r3.u64 = isThread ? ResumeThread(object & 0xFFFF) : 0; // previous suspend count
 }
 
-PPC_FUNC(__imp__KeInitializeSemaphore)
-{
-    // No-op -- nothing observed waits on or releases this semaphore.
-}
-
 PPC_FUNC(__imp__ExRegisterTitleTerminateNotification)
 {
     // No-op -- no evidence the registered notification needs to fire.
@@ -1374,11 +1395,9 @@ PPC_FUNC(__imp__ExCreateThread)
     uint32_t tlsSlotIndex;
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
-        stackBase = g_bumpAllocatorNext;
-        g_bumpAllocatorNext += kStackSize + kBumpAllocatorGap;
+        stackBase = AllocateOrExit(g_virtualHeap, kStackSize);
 
-        tlsBlockBase = g_bumpAllocatorNext;
-        g_bumpAllocatorNext += kTlsBlockSize + kBumpAllocatorGap;
+        tlsBlockBase = AllocateOrExit(g_virtualHeap, kTlsBlockSize);
 
         handle = g_nextHandle++;
         g_handleTable[handle] = HandleObject{ HandleObjectType::Thread, false };
@@ -1475,33 +1494,150 @@ PPC_FUNC(__imp__ExCreateThread)
     ctx.r3.u64 = 0; // STATUS_SUCCESS
 }
 
-PPC_FUNC(__imp__KeWaitForSingleObject)
+// Kernel dispatcher objects live in guest memory and are waited on by address:
+// type byte at +0, signal state at +4 (Finding 199). They share g_stateMutex
+// and g_handleSignalCv with the handle-based objects.
+enum : uint8_t
 {
-    uint32_t timeoutPtr = (uint32_t)ctx.r7.u64;
+    kDispatcherSynchronizationEvent = 1, // auto-reset
+    kDispatcherSemaphore = 5,
+};
 
+// Both need g_stateMutex held.
+static bool IsDispatcherSignaled(uint8_t* base, uint32_t object)
+{
+    if ((object & 0xFFFF0000u) == kFakeObjectTag)
+    {
+        // Came from ObReferenceObjectByHandle.
+        auto it = g_handleTable.find(object & 0xFFFF);
+        return it == g_handleTable.end() || it->second.signaled;
+    }
+    return (int32_t)PPC_LOAD_U32(object + 4) > 0;
+}
+
+static void AcquireDispatcher(uint8_t* base, uint32_t object)
+{
+    if ((object & 0xFFFF0000u) == kFakeObjectTag)
+    {
+        return;
+    }
+    switch (PPC_LOAD_U8(object))
+    {
+        case kDispatcherSynchronizationEvent:
+            PPC_STORE_U32(object + 4, 0);
+            break;
+        case kDispatcherSemaphore:
+            PPC_STORE_U32(object + 4, PPC_LOAD_U32(object + 4) - 1);
+            break;
+        default:
+            break; // notification events and threads stay signaled
+    }
+}
+
+// Returns false on timeout. Negative timeouts are relative, in 100 ns units;
+// absolute ones have not been observed and wait without a limit.
+template<typename Predicate>
+static bool WaitForDispatcher(std::unique_lock<std::mutex>& lock, uint8_t* base, uint32_t timeoutPtr, Predicate ready)
+{
     if (timeoutPtr != 0)
     {
-        int64_t timeoutValue = (int64_t)PPC_LOAD_U64(timeoutPtr);
-        if (timeoutValue < 0)
+        int64_t timeout = (int64_t)PPC_LOAD_U64(timeoutPtr);
+        if (timeout <= 0)
         {
-            // Negative = relative time, in 100ns units (standard NT convention).
-            // Confirmed via captured runtime value from a real guest
-            // timeout-polling loop: -300000 = -30ms, a legitimate bounded poll,
-            // not an infinite/forever wait (see Phase 2I design spec).
-            int64_t hundredNsUnits = -timeoutValue;
-            auto durationMs = std::chrono::milliseconds(hundredNsUnits / 10000);
-            std::this_thread::sleep_for(durationMs);
-
-            ctx.r3.u64 = 258; // STATUS_TIMEOUT
-            return;
+            return g_handleSignalCv.wait_for(lock, std::chrono::microseconds(-timeout / 10), ready);
         }
-        // Positive (absolute time) -- not observed yet, fall through to the
-        // existing immediate-success behavior rather than guess at handling.
     }
+    g_handleSignalCv.wait(lock, ready);
+    return true;
+}
 
-    // TimeoutPtr null (wait forever) or an unobserved absolute-time case:
-    // keep existing behavior.
-    ctx.r3.u64 = 0;
+PPC_FUNC(__imp__KeWaitForSingleObject)
+{
+    uint32_t object = ctx.r3.u32;
+    std::unique_lock<std::mutex> lock(g_stateMutex);
+    if (!WaitForDispatcher(lock, base, ctx.r7.u32, [&] { return IsDispatcherSignaled(base, object); }))
+    {
+        ctx.r3.u64 = 258; // STATUS_TIMEOUT
+        return;
+    }
+    AcquireDispatcher(base, object);
+    ctx.r3.u64 = 0; // STATUS_SUCCESS
+}
+
+PPC_FUNC(__imp__KeWaitForMultipleObjects)
+{
+    uint32_t count = ctx.r3.u32;
+    uint32_t objects = ctx.r4.u32;
+    bool waitAny = ctx.r5.u32 != 0;
+    uint32_t satisfied = 0;
+
+    std::unique_lock<std::mutex> lock(g_stateMutex);
+    bool woke = WaitForDispatcher(lock, base, ctx.r9.u32, [&]
+    {
+        for (uint32_t i = 0; i < count; i++)
+        {
+            bool signaled = IsDispatcherSignaled(base, PPC_LOAD_U32(objects + i * 4));
+            if (signaled && waitAny)
+            {
+                satisfied = i;
+                return true;
+            }
+            if (!signaled && !waitAny)
+            {
+                return false;
+            }
+        }
+        return !waitAny;
+    });
+    if (!woke)
+    {
+        ctx.r3.u64 = 258; // STATUS_TIMEOUT
+        return;
+    }
+    for (uint32_t i = 0; i < count; i++)
+    {
+        if (!waitAny || i == satisfied)
+        {
+            AcquireDispatcher(base, PPC_LOAD_U32(objects + i * 4));
+        }
+    }
+    ctx.r3.u64 = satisfied; // STATUS_WAIT_0 + index
+}
+
+PPC_FUNC(__imp__KeSetEvent)
+{
+    uint32_t object = ctx.r3.u32;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    ctx.r3.u64 = PPC_LOAD_U32(object + 4);
+    PPC_STORE_U32(object + 4, 1);
+    g_handleSignalCv.notify_all();
+}
+
+PPC_FUNC(__imp__KeResetEvent)
+{
+    uint32_t object = ctx.r3.u32;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    ctx.r3.u64 = PPC_LOAD_U32(object + 4);
+    PPC_STORE_U32(object + 4, 0);
+}
+
+PPC_FUNC(__imp__KeInitializeSemaphore)
+{
+    uint32_t object = ctx.r3.u32;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    PPC_STORE_U8(object, kDispatcherSemaphore);
+    PPC_STORE_U32(object + 4, ctx.r4.u32);  // count
+    PPC_STORE_U32(object + 16, ctx.r5.u32); // limit
+}
+
+PPC_FUNC(__imp__KeReleaseSemaphore)
+{
+    uint32_t object = ctx.r3.u32;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    uint32_t previous = PPC_LOAD_U32(object + 4);
+    PPC_STORE_U32(object + 4, std::min(previous + ctx.r5.u32, PPC_LOAD_U32(object + 16)));
+    g_handleSignalCv.notify_all();
+    ctx.r3.u64 = previous;
 }
 
 PPC_FUNC(__imp__RtlFillMemoryUlong)
@@ -1542,13 +1678,6 @@ PPC_FUNC(__imp__MmSetAddressProtect)
 {
     // No-op -- no real page-protection enforcement.
     ctx.r3.u64 = 0; // STATUS_SUCCESS
-}
-
-PPC_FUNC(__imp__KeSetEvent)
-{
-    // No-op -- no real dispatcher-object state tracked, same reasoning as
-    // the existing KeResetEvent stub.
-    ctx.r3.u64 = 0; // previous signal state
 }
 
 PPC_FUNC(__imp__KeEnterCriticalRegion)
@@ -1679,13 +1808,12 @@ PPC_FUNC(__imp__VdInitializeRingBuffer)
 
 // Real semantics: the GPU writes its "consumed up to here" read pointer to this address
 // so the CPU knows how much ring space is free. Handled in GpuCommandTracer::
-// ScanAndTraceFrame, called once per VdSwap -- see there for why this always reports
-// "caught up" rather than left unanswered (Phase 3H's APC-delivery lesson applied here
-// deliberately).
+// ScanAndTraceFrame. The title passes a true physical address, without the window bits
+// (Finding 203).
 PPC_FUNC(__imp__VdEnableRingBufferRPtrWriteBack)
 {
     uint32_t addr = (uint32_t)ctx.r3.u64;
-    g_gpuTracer.SetRptrWriteBackAddr(addr);
+    g_gpuTracer.SetRptrWriteBackAddr(addr | kPhysicalStart);
 }
 
 PPC_FUNC(__imp__VdQueryVideoMode)
@@ -1737,9 +1865,7 @@ PPC_FUNC(__imp__VdGetSystemCommandBuffer)
         std::lock_guard<std::mutex> lock(g_stateMutex);
         if (g_systemCommandBufferAddr == 0)
         {
-            g_systemCommandBufferAddr = g_bumpAllocatorNext;
-            g_bumpAllocatorNext += kSystemCommandBufferSize + kBumpAllocatorGap;
-            g_gpuTracer.RegisterSystemCommandBuffer(g_systemCommandBufferAddr, kSystemCommandBufferSize);
+            g_systemCommandBufferAddr = AllocateOrExit(g_physicalHeap, kSystemCommandBufferSize);
         }
     }
 
@@ -1847,33 +1973,6 @@ PPC_FUNC(__imp__VdSwap)
         ctx.r3.u64 = 0; // source: vblank
         ctx.r4.u64 = g_gpuTracer.GraphicsInterruptContext();
         PPC_CALL_INDIRECT_FUNC(callback);
-    }
-
-    // Real hardware's kernel-level D3D swap-completion handler (outside this title's
-    // own XEX, never emulated by this project -- confirmed via a write-watchpoint
-    // spanning full boot through the Finding 48 plateau that nothing in the game's own
-    // compiled image ever registers the callback slot at *([self+10772]+16)) is what
-    // decrements self+10868 (the in-flight-swap counter, Finding 54) as the GPU
-    // finishes each submitted swap. Without it, sub_820B5B08 permanently switches to
-    // queueing every submission into the self+13000 pending list after the first swap
-    // and the main ring buffer never receives new content again (Finding 38's original
-    // "quiet ring buffer" mystery). Tried decrementing by 1 at the point the real
-    // callback would fire (private/ppc hand-edit, since reverted) -- insufficient,
-    // because only the FIRST swap ever reaches the real ring (everything after queues
-    // before it can generate its own completion signal), so the counter still grows
-    // unbounded (confirmed live: reached 0x20+ over a run while the one real decrement
-    // barely dented it). This project has no real asynchronous GPU with its own
-    // completion timing to signal from -- the closest honest equivalent is "by the
-    // next vblank, whatever was in flight is done", so reset the counter here, once
-    // per real VdSwap call, unconditionally.
-    //
-    // The device object is the context the title registers with its interrupt
-    // callback. Never hardcode its address: it moves with every change to the
-    // allocator, and the counter then silently stops being reset (Finding 197).
-    uint32_t device = g_gpuTracer.GraphicsInterruptContext();
-    if (device != 0)
-    {
-        PPC_STORE_U32(device + 10868, 0);
     }
 
     // Milestone 1 (Metal renderer): record that a real frame was
