@@ -10063,7 +10063,9 @@ Finding 209: input works, and a full match runs. `XamInputGetState` always answe
 `--press`. A scripted run goes from boot through the menus into The Broiler (Last Man
 Standing), through the countdown and the match to the score screen, in 75 s. About 40
 shaders are used in the arena; all translate, and the renderer reports nothing it cannot
-do. Not checked: whether the player's car follows the stick, and real controllers.
+do. The left stick drives the car: held right or down, The King goes that way; the right
+trigger alone does not move it. Key events sent to the game window also work, from the
+title screen into a match. Not checked: real controllers.
 
 Finding 210: resolved surfaces stay on the GPU. The arena ran at 6 frames per second: each frame
 waited for the GPU 67 times and moved 60 resolved rectangles through tiled guest memory.

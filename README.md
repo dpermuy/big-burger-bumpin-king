@@ -18,11 +18,24 @@ Needs CMake, Ninja and Homebrew LLVM.
 4. `tools/regenerate_ppc.sh` generates the C++ code in `private/ppc`.
 5. `cmake --build build`
 
-Run with `./build/BigBumpinHost --window --seconds 60`. Add `--screenshots DIR` to save the
+Run with `./build/BigBumpinHost --window --seconds 600`; it stops after that many seconds. Add `--screenshots DIR` to save the
 picture once per second.
 
-Keys: arrows and return (Start), space (A), X (B), C (X), V (Y), tab (Back), WASD (stick),
-left shift and left control (triggers), Q and E (shoulders). Controllers should work too.
+The keyboard works while the game window is in front:
+
+| Key | Controller | Use |
+|---|---|---|
+| W A S D | left stick | drive: the car goes the way you push |
+| arrows | directional pad | menus |
+| return | Start | title screen |
+| space | A | select |
+| X | B | back |
+| C, V | X, Y | |
+| Q, E | shoulders | |
+| left shift, left control | right, left trigger | |
+| tab | Back | |
+
+Controllers should work too, but are untested.
 
 Run the tests with `ctest --test-dir build`.
 

@@ -38,6 +38,11 @@ set_source_files_properties(tests/xenos_shader_test.mm PROPERTIES COMPILE_FLAGS 
 add_test(NAME XenosShader COMMAND XenosShaderTest)
 set_tests_properties(XenosShader PROPERTIES SKIP_RETURN_CODE 77)
 
+add_executable(InputTest tests/input_test.mm host/input.mm)
+target_link_libraries(InputTest PRIVATE "-framework AppKit" "-framework GameController")
+set_source_files_properties(tests/input_test.mm host/input.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+add_test(NAME Input COMMAND InputTest)
+
 file(GLOB BIGBUMPIN_PPC_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/private/ppc/*.cpp")
 
 if(BIGBUMPIN_PPC_SOURCES)
