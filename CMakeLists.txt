@@ -56,9 +56,9 @@ if(BIGBUMPIN_PPC_SOURCES)
     # for all of this generated PPC code.
     target_compile_options(BigBumpinPPC PRIVATE -Wno-unused-label -Wno-unused-variable -fno-finite-loops)
 
-    add_executable(BigBumpinHost host/main.cpp host/kernel_stubs.cpp host/kernel_impl.cpp host/xdvdfs.cpp host/gpu_trace.cpp host/gpu_state.cpp host/xenos_shader.cpp host/xenos_texture.cpp host/gpu_renderer.mm host/renderer_metal.mm)
-    target_link_libraries(BigBumpinHost PRIVATE BigBumpinPPC XenonUtils fmt::fmt "-framework Metal" "-framework MetalKit" "-framework Cocoa" "-framework QuartzCore")
-    set_source_files_properties(host/gpu_renderer.mm host/renderer_metal.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    add_executable(BigBumpinHost host/main.cpp host/kernel_stubs.cpp host/kernel_impl.cpp host/xdvdfs.cpp host/gpu_trace.cpp host/gpu_state.cpp host/xenos_shader.cpp host/xenos_texture.cpp host/gpu_renderer.mm host/renderer_metal.mm host/input.mm)
+    target_link_libraries(BigBumpinHost PRIVATE BigBumpinPPC XenonUtils fmt::fmt "-framework Metal" "-framework MetalKit" "-framework Cocoa" "-framework QuartzCore" "-framework GameController")
+    set_source_files_properties(host/gpu_renderer.mm host/renderer_metal.mm host/input.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 
     add_executable(PpcExtraOpsTest tests/ppc_extra_ops_test.cpp)
     target_include_directories(PpcExtraOpsTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/private/ppc" "${CMAKE_CURRENT_SOURCE_DIR}/host")

@@ -731,6 +731,9 @@ void SaveScreenshot(const uint32_t dwords[6])
     char name[32];
     snprintf(name, sizeof(name), "/frame_%04d.png", g_screenshotCount++);
     if (![png writeToFile:@((g_screenshotDirectory + name).c_str()) atomically:NO]) LogOnce("could not write a screenshot to " + g_screenshotDirectory);
+    static uint64_t lastSwaps = 0;
+    fprintf(stderr, "[gpu] saved %s, %llu swaps since the previous one\n", name + 1, g_statistics.swaps - lastSwaps);
+    lastSwaps = g_statistics.swaps;
 }
 
 bool CompileShader(Shader& shader, bool pixel)

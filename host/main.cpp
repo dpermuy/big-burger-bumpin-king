@@ -6,6 +6,7 @@
 #include <image.h>
 #include "gpu_renderer.h"
 #include "gpu_trace.h"
+#include "input.h"
 #include "xdvdfs.h"
 #include "renderer_metal.h"
 
@@ -176,6 +177,15 @@ int main(int argc, char** argv)
         {
             g_gpuTracer.EnableTrace();
         }
+        // --press SCRIPT: press buttons at given seconds, for example "25:start,30:a".
+        else if (std::string(argv[i]) == "--press" && i + 1 < argc)
+        {
+            if (!Input_SetScript(argv[++i]))
+            {
+                HostPrintln("Cannot read the --press script '{}'.", argv[i]);
+                return 1;
+            }
+        }
         // --screenshots DIR: save the picture as a PNG once per second. Works without a window.
         else if (std::string(argv[i]) == "--screenshots" && i + 1 < argc)
         {
@@ -210,6 +220,7 @@ int main(int argc, char** argv)
             HostPrintln("Failed to create the window -- exiting.");
             std::_Exit(1);
         }
+        Input_Init();
     }
 
     if (!g_xdvdfsImage.Open(isoPath))

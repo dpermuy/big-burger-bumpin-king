@@ -4,6 +4,7 @@
 #include "host_print.h"
 #include "xdvdfs.h"
 #include "gpu_trace.h"
+#include "input.h"
 #include "guest_heap.h"
 
 #include <algorithm>
@@ -1178,14 +1179,68 @@ PPC_FUNC(__imp__KeTlsGetValue)
 
 constexpr uint32_t kErrorDeviceNotConnected = 0x48F;
 
-PPC_FUNC(__imp__XamInputGetCapabilities)
+// Writes an XINPUT_GAMEPAD (12 bytes).
+static void StoreGamepad(uint8_t* base, uint32_t address, const GamepadState& state)
 {
-    ctx.r3.u64 = kErrorDeviceNotConnected;
+    PPC_STORE_U16(address, state.buttons);
+    PPC_STORE_U8(address + 2, state.leftTrigger);
+    PPC_STORE_U8(address + 3, state.rightTrigger);
+    PPC_STORE_U16(address + 4, (uint16_t)state.leftX);
+    PPC_STORE_U16(address + 6, (uint16_t)state.leftY);
+    PPC_STORE_U16(address + 8, (uint16_t)state.rightX);
+    PPC_STORE_U16(address + 10, (uint16_t)state.rightY);
 }
 
+// The user index is 0-3, or 0xFF (with flags in the upper bits) for any user.
+static uint32_t InputPlayer(uint32_t userIndex)
+{
+    return (userIndex & 0xFF) == 0xFF ? 0 : userIndex;
+}
+
+// (user index, flags, XINPUT_CAPABILITIES*)
+PPC_FUNC(__imp__XamInputGetCapabilities)
+{
+    GamepadState state;
+    uint32_t address = ctx.r5.u32;
+    if (!Input_GetState(InputPlayer(ctx.r3.u32), state))
+    {
+        ctx.r3.u64 = kErrorDeviceNotConnected;
+        return;
+    }
+    if (address != 0)
+    {
+        // Every button and the full range of every axis are present.
+        GamepadState all;
+        all.buttons = 0xF3FF;
+        all.leftTrigger = all.rightTrigger = 0xFF;
+        all.leftX = all.leftY = all.rightX = all.rightY = -1;
+        PPC_STORE_U8(address, 1);      // XINPUT_DEVTYPE_GAMEPAD
+        PPC_STORE_U8(address + 1, 1);  // XINPUT_DEVSUBTYPE_GAMEPAD
+        PPC_STORE_U16(address + 2, 0);
+        StoreGamepad(base, address + 4, all);
+        PPC_STORE_U32(address + 16, 0); // no vibration motors
+    }
+    ctx.r3.u64 = 0;
+}
+
+// (user index, flags, XINPUT_STATE*)
 PPC_FUNC(__imp__XamInputGetState)
 {
-    ctx.r3.u64 = kErrorDeviceNotConnected;
+    GamepadState state;
+    uint32_t address = ctx.r5.u32;
+    if (!Input_GetState(InputPlayer(ctx.r3.u32), state))
+    {
+        ctx.r3.u64 = kErrorDeviceNotConnected;
+        return;
+    }
+    if (address != 0)
+    {
+        // The packet number only has to differ when the state does.
+        static std::atomic<uint32_t> packet{0};
+        PPC_STORE_U32(address, ++packet);
+        StoreGamepad(base, address + 4, state);
+    }
+    ctx.r3.u64 = 0;
 }
 
 // Finding 69 (handle validation/output-pointer contract) + Finding 73 (the real
