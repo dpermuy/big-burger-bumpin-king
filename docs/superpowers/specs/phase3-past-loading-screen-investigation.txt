@@ -10029,3 +10029,31 @@ decoder's output: they show the real intro video.
 
 Next: draw them. The renderer does not handle DRAW_INDX, IM_LOAD (0x27),
 LOAD_ALU_CONSTANT (0x2F), textures, or shaders beyond a plain copy.
+
+Finding 205: the videos and the title screen are on screen. The old renderer drew only
+position-and-color shaders and never saw `DRAW_INDX`. It is replaced. `host/xenos_shader.cpp`
+translates shader microcode to Metal source (arithmetic, constants, texture and vertex
+fetches, predicates, loops). `host/xenos_texture.cpp` untiles and converts textures.
+`host/gpu_renderer.mm` executes draws into host textures that stand in for EDRAM. A
+resolve waits for the GPU and writes the pixels to guest memory in the tiled layout, so
+later fetches read them like any other texture. A 36 s run shows "Loading", the legal
+text, the King Games and Blitz Games videos, and the title screen with "Press START".
+The boot uses six shaders, three vertex and three pixel; all translate and compile.
+
+Finding 206: shaders and constants also come from memory. `IM_LOAD` (0x27) gives the address
+and size of the microcode, and `LOAD_ALU_CONSTANT` (0x2F) copies constants from memory.
+The shader that turns the three video planes into RGB takes its conversion factors
+(1.164, 1.596, 0.813, 2.018, 0.391) this way, in pixel constants 254 and 255.
+
+Finding 207: the picture to show is named by the swap. `VdSwap` receives the fetch constant of
+the front buffer. It now adds a packet of our own (0x64) after it in the command stream,
+so the picture changes only after everything before it is drawn. The address in the
+constant is virtual and has to be reduced to a physical one.
+
+Finding 208: the videos sit exactly on the far plane. The quad is at z = 50000, which is the far
+plane. Depth is reversed, so it lands on depth 0, and it is drawn with a GREATER test on
+a buffer cleared to 0. In correctly rounded single precision the result is exactly 0 and
+the test fails: the text appeared, the videos did not. The matrix constant (0x3F800D1D)
+is the correctly rounded one. Less exact arithmetic in the console's shader unit would
+explain it (truncating gives 49999.996, which passes), but this is not confirmed. The
+workaround moves projected vertices within one 24-bit step of depth 0 to that step.

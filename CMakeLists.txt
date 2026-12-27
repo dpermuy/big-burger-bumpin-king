@@ -29,6 +29,15 @@ add_test(NAME GpuState COMMAND GpuStateTest)
 add_executable(GuestHeapTest tests/guest_heap_test.cpp)
 add_test(NAME GuestHeap COMMAND GuestHeapTest)
 
+add_executable(XenosTextureTest tests/xenos_texture_test.cpp host/xenos_texture.cpp)
+add_test(NAME XenosTexture COMMAND XenosTextureTest)
+
+add_executable(XenosShaderTest tests/xenos_shader_test.mm host/xenos_shader.cpp)
+target_link_libraries(XenosShaderTest PRIVATE "-framework Metal" "-framework Foundation")
+set_source_files_properties(tests/xenos_shader_test.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+add_test(NAME XenosShader COMMAND XenosShaderTest)
+set_tests_properties(XenosShader PROPERTIES SKIP_RETURN_CODE 77)
+
 file(GLOB BIGBUMPIN_PPC_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/private/ppc/*.cpp")
 
 if(BIGBUMPIN_PPC_SOURCES)
@@ -47,9 +56,9 @@ if(BIGBUMPIN_PPC_SOURCES)
     # for all of this generated PPC code.
     target_compile_options(BigBumpinPPC PRIVATE -Wno-unused-label -Wno-unused-variable -fno-finite-loops)
 
-    add_executable(BigBumpinHost host/main.cpp host/kernel_stubs.cpp host/kernel_impl.cpp host/xdvdfs.cpp host/gpu_trace.cpp host/gpu_state.cpp host/gpu_draw_list.cpp host/shader_decode.cpp host/shader_translate.cpp host/renderer_metal.mm)
+    add_executable(BigBumpinHost host/main.cpp host/kernel_stubs.cpp host/kernel_impl.cpp host/xdvdfs.cpp host/gpu_trace.cpp host/gpu_state.cpp host/xenos_shader.cpp host/xenos_texture.cpp host/gpu_renderer.mm host/renderer_metal.mm)
     target_link_libraries(BigBumpinHost PRIVATE BigBumpinPPC XenonUtils fmt::fmt "-framework Metal" "-framework MetalKit" "-framework Cocoa" "-framework QuartzCore")
-    set_source_files_properties(host/renderer_metal.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    set_source_files_properties(host/gpu_renderer.mm host/renderer_metal.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 
     add_executable(PpcExtraOpsTest tests/ppc_extra_ops_test.cpp)
     target_include_directories(PpcExtraOpsTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/private/ppc" "${CMAKE_CURRENT_SOURCE_DIR}/host")

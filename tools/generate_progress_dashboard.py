@@ -36,7 +36,8 @@ MILESTONES = [
     ("Intro videos\ndecoded", 195),
     ("Press Start\nvideo reached", 195),
     ("Video draws\nsubmitted", 204),
-    ("Videos and\nmenu on screen", None),
+    ("Title screen\nvisible", 205),
+    ("Main menu", None),
     ("In game", None),
 ]
 

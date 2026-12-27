@@ -5,10 +5,12 @@
 #include <mutex>
 
 #include "gpu_state.h"
-#include "gpu_draw_list.h"
-#include "shader_translate.h"
 
 struct PPCContext;
+
+// Not a hardware packet: VdSwap puts it in the command stream to show the
+// texture in fetch constant 0 (same number as Xenia's PM4_XE_SWAP).
+constexpr uint32_t kPm4OpcodeSwap = 0x64;
 
 class GpuCommandTracer
 {
@@ -40,8 +42,9 @@ public:
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         return gpuState_;
     }
-    FrameDrawList& DrawList() { return frameDrawList_; }
-    ShaderTranslationCache& ShaderTranslation() { return shaderTranslationCache_; }
+    // Writes every packet to gpu_trace.log (about 3 MB per second). Call
+    // before the ring buffer is registered.
+    void EnableTrace() { traceEnabled_ = true; }
 
 private:
     // Findings 55/56/57: ring-space wait loops (sub_820B4EE8) deadlocked because
@@ -72,9 +75,13 @@ private:
     // effect of the scratch registers.
     void WriteGpuRegister(uint8_t* base, uint32_t index, uint32_t value);
 
+    // `read(i)` returns dword i of the packet's payload or of the microcode.
+    template <typename ReadDword>
+    void ExecuteDraw(uint8_t* base, uint32_t count, ReadDword&& read);
+    template <typename ReadDword>
+    void LoadShader(uint32_t type, uint32_t startSize, uint32_t available, ReadDword&& read);
+
     GpuRegisterState gpuState_;
-    FrameDrawList frameDrawList_;
-    ShaderTranslationCache shaderTranslationCache_;
     uint32_t ringBufferBase_ = 0;
     uint32_t ringBufferSize_ = 0;
     uint32_t rptrWriteBackAddr_ = 0;
@@ -97,6 +104,7 @@ private:
     // correlate frame counters against an external clock by hand.
     std::chrono::steady_clock::time_point startTime_{};
     bool startTimeSet_ = false;
+    bool traceEnabled_ = false;
     FILE* logFile_ = nullptr;
 };
 

@@ -1,6 +1,6 @@
-# Phase 3 status: the game boots to its Press Start video
+# Phase 3 status: the title screen is on screen
 
-Summary through Finding 204. Full evidence is in
+Summary through Finding 208. Full evidence is in
 `phase3-past-loading-screen-investigation.txt`.
 
 ## What works
@@ -9,14 +9,14 @@ Summary through Finding 204. Full evidence is in
 - The intro videos are decoded in turn, up to `BB_Bump_PressStart.wmv` (Finding 195).
 - The game submits GPU commands for the whole run, including the textured quads that
   show the videos: about 17,450 `DRAW_INDX` packets in 50 s (Findings 198-204).
+- The window shows the videos and the title screen, "Press START" included (Finding 205).
+  Swaps run at about 25 per second averaged over the boot, the same with and without
+  rendering.
 - No refused indirect calls, and memory use stays flat.
-- Rectangle lists render with correct corners (Findings 143-151). Indexed
-  rectangle lists are implemented but untested (Findings 152-153).
 
 ## What is broken
 
-The window does not show the videos yet. The draws reach the packet scanner, but the
-renderer does not handle them: see the open questions.
+The game cannot go past the title screen: no controller is connected yet.
 
 ## What was wrong before
 
@@ -34,6 +34,8 @@ renderer does not handle them: see the open questions.
 | 202 | Old workarounds raced with the tiling worker | removed |
 | 203 | GPU read pointer stored at the wrong address | `host/kernel_impl.cpp` |
 | 204 | Guest memory never freed | `host/guest_heap.h` |
+| 205-207 | Renderer could not draw textured or computed shaders | `host/gpu_renderer.mm`, `host/xenos_shader.cpp`, `host/xenos_texture.cpp` |
+| 208 | Videos on the far plane failed the depth test | `host/xenos_shader.cpp` (workaround) |
 
 ## Corrections to earlier findings
 
@@ -47,11 +49,11 @@ renderer does not handle them: see the open questions.
 - Finding 196 (submission stops at 4.0 s) was a regression from Finding 195, and the
   workarounds of Findings 54, 61, 63 and 102 covered for Findings 198-203.
 
-## Open questions
+## Not implemented in the renderer
 
-What the renderer needs before the videos appear:
+- Mip levels, 3D textures, and multisampling (4x surfaces are drawn at one sample).
+- EDRAM shared by surfaces of different formats: each format has its own host texture.
+- Gamma color targets, memory export, vertex fetches in pixel shaders.
+- Cube maps and shader loops are written but no game content has exercised them.
 
-1. `DRAW_INDX` (0x22), `IM_LOAD` (0x27) and `LOAD_ALU_CONSTANT` (0x2F).
-2. Shader translation with constants, arithmetic and texture fetches.
-3. Textures: the video frame is three planes (luma, two chroma).
-4. Resolves: tiles are drawn to EDRAM and copied out with a rectangle draw.
+The renderer prints a `[gpu]` line the first time it meets something it cannot do.

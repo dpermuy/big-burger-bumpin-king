@@ -18,12 +18,13 @@ Needs CMake, Ninja and Homebrew LLVM.
 4. `tools/regenerate_ppc.sh` generates the C++ code in `private/ppc`.
 5. `cmake --build build`
 
-Run with `./build/BigBumpinHost --window --seconds 60`. Run the tests with
-`ctest --test-dir build`.
+Run with `./build/BigBumpinHost --window --seconds 60`. Add `--screenshots DIR` to save the
+picture once per second. Run the tests with `ctest --test-dir build`.
 
 ## Layout
 
-- `host/`: the runtime: kernel, file system, GPU command parser, Metal renderer
+- `host/`: the runtime: kernel, file system, GPU command parser, shader
+  translator, Metal renderer
 - `tools/`: code generation and the progress page
 - `patches/`, `config/`: changes to and settings for XenonRecomp
 - `docs/`: designs, plans and the investigation log

@@ -5,12 +5,14 @@ Paste this into a new session started in the repo, or ask it to read this file.
 ## Read first
 
 1. `docs/superpowers/specs/phase3-status-summary.md`
-2. `docs/superpowers/specs/phase3-past-loading-screen-investigation.txt`, Findings 191-204
+2. `docs/superpowers/specs/phase3-past-loading-screen-investigation.txt`, Findings 191-208
 
 ## Working with the project
 
 - Build: `cmake --build build`. Tests: `ctest --test-dir build`.
 - Run: `./build/BigBumpinHost --window --seconds 35` (the default is 10 seconds).
+- `--screenshots DIR` saves the picture once per second, with or without `--window`.
+  `--trace` writes every GPU packet to `gpu_trace.log` (about 3 MB per second).
 - Never edit `private/ppc` by hand. Change the tools, `patches/` or `config/`, then
   run `tools/regenerate_ppc.sh` (10 s; a full rebuild takes 40 s).
 - For temporary probes, define a guest function (`sub_XXXXXXXX`) in any host file and
@@ -25,9 +27,9 @@ Paste this into a new session started in the repo, or ask it to read this file.
 
 ## The next step
 
-Draw the videos. The commands now arrive (Findings 198-204), and
-`gpu_trace.log` shows them. The status summary lists what the renderer lacks. Start
-with the pixel shader that converts the three video planes to RGB.
+Get past the title screen. `XamInputGetState` answers "not connected"; it needs a real
+controller and keyboard. After that, watch for `[gpu]` lines: the menu and the levels will
+use shaders and textures the boot does not.
 
 ## Do not
 

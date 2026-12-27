@@ -4,6 +4,7 @@
 #include "host_print.h"
 #include <file.h>
 #include <image.h>
+#include "gpu_renderer.h"
 #include "gpu_trace.h"
 #include "xdvdfs.h"
 #include "renderer_metal.h"
@@ -159,6 +160,7 @@ int main(int argc, char** argv)
     bool windowMode = false;
     // --seconds N: how long to let the game run before the watchdog ends the process.
     int runSeconds = 10;
+    std::string screenshotDirectory;
     std::vector<const char*> positionalArgs;
     for (int i = 1; i < argc; i++)
     {
@@ -170,6 +172,15 @@ int main(int argc, char** argv)
         {
             runSeconds = std::atoi(argv[++i]);
         }
+        else if (std::string(argv[i]) == "--trace")
+        {
+            g_gpuTracer.EnableTrace();
+        }
+        // --screenshots DIR: save the picture as a PNG once per second. Works without a window.
+        else if (std::string(argv[i]) == "--screenshots" && i + 1 < argc)
+        {
+            screenshotDirectory = argv[++i];
+        }
         else
         {
             positionalArgs.push_back(argv[i]);
@@ -179,6 +190,12 @@ int main(int argc, char** argv)
     const char* xexPath = positionalArgs.size() > 0 ? positionalArgs[0] : "private/default.xex";
     const char* isoPath = positionalArgs.size() > 1 ? positionalArgs[1] : "Big Bumpin' (USA).iso";
     uint8_t* base = SetupMemoryImage(xexPath);
+
+    if ((windowMode || !screenshotDirectory.empty()) && !GpuRenderer_Init(base + 0xA0000000, screenshotDirectory))
+    {
+        HostPrintln("Failed to initialize Metal (no GPU device available?) -- exiting.");
+        std::_Exit(1);
+    }
 
     if (windowMode)
     {
@@ -190,7 +207,7 @@ int main(int argc, char** argv)
         constexpr int kWindowHeight = 720;
         if (!Renderer_Init(kWindowWidth, kWindowHeight))
         {
-            HostPrintln("Failed to initialize Metal renderer (no GPU device available?) -- exiting.");
+            HostPrintln("Failed to create the window -- exiting.");
             std::_Exit(1);
         }
     }
@@ -288,6 +305,7 @@ int main(int argc, char** argv)
         if (status == std::future_status::timeout)
         {
             HostPrintln("Stopped after {} seconds (watchdog, see --seconds) -- the game was still running.", runSeconds);
+            GpuRenderer_PrintStatistics();
             std::_Exit(2);
         }
 
@@ -306,6 +324,7 @@ int main(int argc, char** argv)
         if (status == std::future_status::timeout)
         {
             HostPrintln("Stopped after {} seconds (watchdog, see --seconds) -- the game was still running.", runSeconds);
+            GpuRenderer_PrintStatistics();
             watchdogResult.store(2);
         }
         else

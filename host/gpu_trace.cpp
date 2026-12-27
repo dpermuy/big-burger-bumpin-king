@@ -1,9 +1,7 @@
 #include "gpu_trace.h"
 #include "ppc_config.h"
-#include "shader_decode.h"
+#include "gpu_renderer.h"
 #include <ppc_context.h>
-#include <string>
-#include <cstring>
 #include <vector>
 
 GpuCommandTracer g_gpuTracer;
@@ -23,7 +21,7 @@ namespace
 
 void GpuCommandTracer::EnsureLogOpen()
 {
-    if (!logFile_)
+    if (traceEnabled_ && !logFile_)
     {
         logFile_ = fopen("gpu_trace.log", "w");
     }
@@ -160,7 +158,89 @@ namespace
     constexpr uint32_t kOpcodeSetBinMaskHi = 0x61;
     constexpr uint32_t kOpcodeSetBinSelectLo = 0x62;
     constexpr uint32_t kOpcodeSetBinSelectHi = 0x63;
+    constexpr uint32_t kOpcodeImLoad = 0x27;           // PM4_IM_LOAD
     constexpr uint32_t kOpcodeImLoadImmediate = 0x2B;  // PM4_IM_LOAD_IMMEDIATE
+    constexpr uint32_t kOpcodeLoadAluConstant = 0x2F;  // PM4_LOAD_ALU_CONSTANT
+    constexpr uint32_t kOpcodeSetConstant2 = 0x55;     // PM4_SET_CONSTANT2
+    constexpr uint32_t kOpcodeSwap = kPm4OpcodeSwap;   // written by our VdSwap
+}
+
+template <typename ReadDword>
+void GpuCommandTracer::LoadShader(uint32_t type, uint32_t startSize, uint32_t available, ReadDword&& read)
+{
+    uint32_t dwords = startSize & 0xFFFF;
+    if (type > 1 || (startSize >> 16) != 0 || dwords > available)
+    {
+        if (logFile_) fprintf(logFile_, "-> shader load skipped: type=%u startSize=0x%08X\n", type, startSize);
+        return;
+    }
+    if (!GpuRenderer_IsActive())
+    {
+        return;
+    }
+    std::vector<uint32_t> microcode(dwords);
+    for (uint32_t i = 0; i < dwords; i++)
+    {
+        microcode[i] = read(i);
+    }
+    GpuRenderer_SetShader(type == 1, std::move(microcode));
+}
+
+// The payload is the draw initiator, then for an indexed draw the address and
+// the size of the index buffer (Xenia's ExecutePacketType3Draw).
+template <typename ReadDword>
+void GpuCommandTracer::ExecuteDraw(uint8_t* base, uint32_t count, ReadDword&& read)
+{
+    gpuState_.WriteRegister(GpuRegisterState::kDrawInitiatorRegister, read(0));
+    DrawInitiator di = gpuState_.GetDrawInitiator();
+    if (logFile_)
+    {
+        fprintf(logFile_, "-> DRAW: primType=%u sourceSelect=%u numIndices=%u\n", di.primType, di.sourceSelect, di.numIndices);
+    }
+    if (!GpuRenderer_IsActive())
+    {
+        return;
+    }
+
+    constexpr uint32_t kVgtIndexOffset = 0x2102;
+    uint32_t indexOffset = gpuState_.ReadRegister(kVgtIndexOffset);
+    std::vector<uint32_t> indices(di.numIndices);
+    if (di.sourceSelect == 2) // auto index
+    {
+        for (uint32_t i = 0; i < di.numIndices; i++)
+        {
+            indices[i] = i + indexOffset;
+        }
+    }
+    else if (di.sourceSelect == 0 && count >= 3) // index buffer in memory
+    {
+        uint32_t address = (read(1) & 0x1FFFFFFF) | 0xA0000000u;
+        uint32_t endian = read(2) >> 30;
+        uint32_t resetIndex = gpuState_.ReadRegister(0x2103);
+        for (uint32_t i = 0; i < di.numIndices; i++)
+        {
+            uint32_t value;
+            if (di.indexSize == 1)
+            {
+                value = *reinterpret_cast<volatile uint32_t*>(base + address + i * 4);
+                if (endian == 1) value = ((value & 0x00FF00FFu) << 8) | ((value >> 8) & 0x00FF00FFu);
+                else if (endian == 2) value = __builtin_bswap32(value);
+                else if (endian == 3) value = (value << 16) | (value >> 16);
+            }
+            else
+            {
+                uint16_t half = *reinterpret_cast<volatile uint16_t*>(base + address + i * 2);
+                value = endian == 1 || endian == 2 ? __builtin_bswap16(half) : half;
+            }
+            indices[i] = value == resetIndex ? value : value + indexOffset;
+        }
+    }
+    else
+    {
+        if (logFile_) fprintf(logFile_, "-> DRAW: unsupported sourceSelect=%u, skipped\n", di.sourceSelect);
+        return;
+    }
+    GpuRenderer_Draw(gpuState_, di.primType, indices);
 }
 
 void GpuCommandTracer::WriteGpuRegister(uint8_t* base, uint32_t index, uint32_t value)
@@ -305,6 +385,12 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
                 }
             }
 
+            if ((opcode == kOpcodeEventWriteShd || opcode == kOpcodeInterrupt) && GpuRenderer_IsActive())
+            {
+                // The title reuses memory once it sees either of these.
+                GpuRenderer_Finish();
+            }
+
             if (opcode == kOpcodeEventWriteShd && count == 3)
             {
                 // Real semantics (Xenia's ExecutePacketType3_EVENT_WRITE_SHD,
@@ -404,360 +490,63 @@ uint32_t GpuCommandTracer::ScanBuffer(PPCContext& ctx, uint8_t* base, uint32_t b
                 }
             }
 
-            if (opcode == kOpcodeDrawIndx2 && count >= 1)
+            if (opcode == kOpcodeSetConstant2 && count >= 1)
             {
-                // Real semantics (Xenia's ExecutePacketType3Draw): the
-                // draw initiator travels inside the draw packet itself,
-                // not as a pre-set register -- real hardware mirrors it
-                // into the register file as a side effect of executing
-                // the draw, which is what this write reproduces. DRAW_INDX_2
-                // has no leading viz-query dword, so the initiator is the
-                // packet's first payload dword. Final review finding I1
-                // (this project's own prior assumption that TYPE0 writes
-                // alone would populate this register was wrong -- live
-                // data showed 49 real DRAW_INDX_2 packets and zero TYPE0
-                // writes to this register).
-                uint32_t drawInitiatorValue = LoadU32(base, at(offsetBytes + 4));
-                gpuState_.WriteRegister(GpuRegisterState::kDrawInitiatorRegister, drawInitiatorValue);
-
-                DrawInitiator di = gpuState_.GetDrawInitiator();
-
-                // Only real Xenos primitive types with a direct Metal
-                // equivalent produce a DrawCommand (confirmed real values
-                // against Xenia's xenos::PrimitiveType). Notably
-                // kTriangleFan (5) has no modern Metal equivalent, and
-                // kRectangleList (8) is confirmed real and common in this
-                // project's own captured trace but also unsupported here.
-                bool havePrimType = true;
-                bool isRectList = false;
-                DrawPrimitiveType mappedPrimType = DrawPrimitiveType::Point;
-                switch (di.primType)
+                uint32_t baseRegister = LoadU32(base, at(offsetBytes + 4)) & 0xFFFF;
+                for (uint32_t i = 0; i < count - 1; i++)
                 {
-                    case 1: mappedPrimType = DrawPrimitiveType::Point; break;
-                    case 2: mappedPrimType = DrawPrimitiveType::Line; break;
-                    case 3: mappedPrimType = DrawPrimitiveType::LineStrip; break;
-                    case 4: mappedPrimType = DrawPrimitiveType::Triangle; break;
-                    case 6: mappedPrimType = DrawPrimitiveType::TriangleStrip; break;
-                    case 8: mappedPrimType = DrawPrimitiveType::Triangle; isRectList = true; break;
-                    default: havePrimType = false; break;
-                }
-
-                if (!havePrimType)
-                {
-                    if (logFile_) fprintf(logFile_, "%s-> DRAW_INDX_2: unsupported primType=%u, skipped\n", indent, di.primType);
-                }
-                else if (di.sourceSelect == 1)
-                {
-                    // kImmediate: unsupported even by Xenia itself.
-                    if (logFile_) fprintf(logFile_, "%s-> DRAW_INDX_2: kImmediate source select unsupported, skipped\n", indent);
-                }
-                else if (di.sourceSelect != 0 && di.sourceSelect != 2)
-                {
-                    // Final review finding I4 (part 2): sourceSelect only
-                    // defines 0 (kDMA), 1 (kImmediate), 2 (kAutoIndex) --
-                    // value 3 is undefined/reserved and must not be
-                    // silently treated as kAutoIndex.
-                    if (logFile_) fprintf(logFile_, "%s-> DRAW_INDX_2: undefined sourceSelect=%u, skipped\n", indent, di.sourceSelect);
-                }
-                else
-                {
-                    VertexFetchConstant vfc = gpuState_.GetVertexFetchConstant(0);
-                    uint32_t vertexByteAddr = (vfc.address << 2) | 0xA0000000u;
-                    uint32_t vertexByteSize = vfc.size * 4;
-                    constexpr uint32_t kMaxVertexBufferBytes = 16u * 1024u * 1024u;
-
-                    // Final review finding I4 (part 1): resolve the kDMA
-                    // index buffer BEFORE deciding whether to build a
-                    // DrawCommand at all -- a kDMA draw whose index buffer
-                    // can't be resolved (truncated packet, zero/oversized
-                    // NUM_WORDS) must be skipped entirely, not silently
-                    // drawn as if it were non-indexed over the whole
-                    // vertex buffer.
-                    bool isIndexed = (di.sourceSelect == 0);
-                    bool indexResolutionFailed = false;
-                    std::vector<uint8_t> resolvedIndexData;
-                    uint32_t resolvedIndexCount = 0;
-                    bool indexIs32Bit = (di.indexSize == 1);
-
-                    if (isIndexed)
-                    {
-                        if (count < 3)
-                        {
-                            indexResolutionFailed = true;
-                        }
-                        else
-                        {
-                            // kDMA: real index buffer base/size travel in
-                            // this same packet's next two payload dwords
-                            // (Xenia's ExecutePacketType3Draw). VGT_DMA_BASE
-                            // is already a byte address (unlike the fetch
-                            // constant's dword-granular address field).
-                            uint32_t dmaBase = LoadU32(base, at(offsetBytes + 8));
-                            uint32_t dmaSizeValue = LoadU32(base, at(offsetBytes + 12));
-                            uint32_t numWords = dmaSizeValue & 0xFFFFFF;
-                            uint32_t indexWidthBytes = indexIs32Bit ? 4 : 2;
-                            uint32_t indexByteAddr = dmaBase | 0xA0000000u;
-                            uint32_t indexByteSize = numWords * indexWidthBytes;
-
-                            if (indexByteSize == 0 || indexByteSize > kMaxVertexBufferBytes)
-                            {
-                                indexResolutionFailed = true;
-                            }
-                            else
-                            {
-                                resolvedIndexData.resize(indexByteSize);
-                                if (indexIs32Bit)
-                                {
-                                    for (uint32_t i = 0; i + 4 <= indexByteSize; i += 4)
-                                    {
-                                        uint32_t v = LoadU32(base, indexByteAddr + i);
-                                        resolvedIndexData[i + 0] = (v >> 0) & 0xFF;
-                                        resolvedIndexData[i + 1] = (v >> 8) & 0xFF;
-                                        resolvedIndexData[i + 2] = (v >> 16) & 0xFF;
-                                        resolvedIndexData[i + 3] = (v >> 24) & 0xFF;
-                                    }
-                                }
-                                else
-                                {
-                                    for (uint32_t i = 0; i + 2 <= indexByteSize; i += 2)
-                                    {
-                                        uint16_t v = __builtin_bswap16(*reinterpret_cast<volatile uint16_t*>(base + indexByteAddr + i));
-                                        resolvedIndexData[i + 0] = v & 0xFF;
-                                        resolvedIndexData[i + 1] = (v >> 8) & 0xFF;
-                                    }
-                                }
-                                // Final review finding I5: the real resolved
-                                // index buffer can hold fewer indices than
-                                // the draw initiator's own numIndices claims
-                                // (a truncated/mismatched NUM_WORDS) --
-                                // clamp what gets passed to Metal to what
-                                // the buffer actually holds, never read past
-                                // its end.
-                                resolvedIndexCount = (indexByteSize / indexWidthBytes < di.numIndices)
-                                    ? (indexByteSize / indexWidthBytes) : di.numIndices;
-                            }
-                        }
-                    }
-
-                    if (vertexByteSize == 0 || vertexByteSize > kMaxVertexBufferBytes)
-                    {
-                        if (logFile_) fprintf(logFile_, "%s-> DRAW_INDX_2: vertex buffer size %u bytes out of sane range, skipped\n", indent, vertexByteSize);
-                    }
-                    else if (isIndexed && indexResolutionFailed)
-                    {
-                        if (logFile_) fprintf(logFile_, "%s-> DRAW_INDX_2: kDMA index buffer could not be resolved, skipped\n", indent);
-                    }
-                    else
-                    {
-                        DrawCommand cmd;
-                        cmd.primitiveType = mappedPrimType;
-                        cmd.vertexData.resize(vertexByteSize);
-                        for (uint32_t i = 0; i < vertexByteSize; i += 4)
-                        {
-                            uint32_t floatBits = LoadU32(base, vertexByteAddr + i);
-                            cmd.vertexData[i + 0] = (floatBits >> 0) & 0xFF;
-                            cmd.vertexData[i + 1] = (floatBits >> 8) & 0xFF;
-                            cmd.vertexData[i + 2] = (floatBits >> 16) & 0xFF;
-                            cmd.vertexData[i + 3] = (floatBits >> 24) & 0xFF;
-                        }
-                        // Use the real translated vertex shader's own
-                        // decoded stride once translation has succeeded
-                        // -- the hardcoded 12 (float3-only) was always a
-                        // documented placeholder assumption (sub-project
-                        // 2's own spec), and this project's real vertex
-                        // shader actually interleaves a second, float4
-                        // attribute at stride 28, not 12.
-                        TranslationResult currentVs = shaderTranslationCache_.CurrentVertexShader();
-                        uint32_t realStride = (currentVs.success && currentVs.vertexStrideBytes != 0)
-                            ? currentVs.vertexStrideBytes : 12;
-                        uint32_t bufferVertexCapacity = vertexByteSize / realStride;
-
-                        if (isRectList)
-                        {
-                            // kRectangleList (Xenia xenos.h PrimitiveType 0x08): three
-                            // vertices per rectangle, right angle at v1, fourth corner
-                            // D = v0 + v2 - v1. Expanded to triangles (A,B,C) and (A,C,D).
-                            // Indexed draws gather vertices through the index buffer;
-                            // non-indexed draws use the vertices in order. Each source
-                            // record keeps the full stride so the translated vertex layout
-                            // still applies. D's extra attributes copy B's record
-                            // (approximate, not Xenia-verified).
-                            std::vector<uint32_t> srcIdx;
-                            if (isIndexed)
-                            {
-                                uint32_t width = indexIs32Bit ? 4u : 2u;
-                                uint32_t n = (uint32_t)resolvedIndexData.size() / width;
-                                if (n > resolvedIndexCount) n = resolvedIndexCount;
-                                srcIdx.reserve(n);
-                                for (uint32_t k = 0; k < n; k++)
-                                {
-                                    uint32_t v;
-                                    if (indexIs32Bit) { std::memcpy(&v, resolvedIndexData.data() + (size_t)k * 4, 4); }
-                                    else { uint16_t h; std::memcpy(&h, resolvedIndexData.data() + (size_t)k * 2, 2); v = h; }
-                                    srcIdx.push_back(v);
-                                }
-                            }
-                            else
-                            {
-                                uint32_t n = (bufferVertexCapacity < di.numIndices) ? bufferVertexCapacity : di.numIndices;
-                                for (uint32_t k = 0; k < n; k++) srcIdx.push_back(k);
-                            }
-                            srcIdx.resize(srcIdx.size() - srcIdx.size() % 3);
-
-                            // Xenos PA_CL_VTE_CNTL (0x2206) bits 0-5 are the viewport
-                            // scale/offset enables. Clear means the position is a window
-                            // pixel coordinate; map it to NDC for the game's 1280x720 target.
-                            bool viewportOff = (gpuState_.ReadRegister(0x2206) & 0x3F) == 0;
-
-                            std::vector<uint8_t> expanded;
-                            expanded.reserve(srcIdx.size() / 3 * 6 * realStride);
-                            auto gather = [&](uint32_t idx, std::vector<uint8_t>& rec) -> bool
-                            {
-                                if (idx >= bufferVertexCapacity) return false;
-                                rec.assign(cmd.vertexData.data() + (size_t)idx * realStride,
-                                           cmd.vertexData.data() + (size_t)(idx + 1) * realStride);
-                                return true;
-                            };
-                            auto readPos = [](const std::vector<uint8_t>& rec, float out[3]) { std::memcpy(out, rec.data(), 12); };
-                            auto toNdc = [](float v[3]) { v[0] = (v[0] + 0.5f) * 2.0f / 1280.0f - 1.0f; v[1] = 1.0f - (v[1] + 0.5f) * 2.0f / 720.0f; };
-
-                            for (size_t r = 0; r + 2 < srcIdx.size(); r += 3)
-                            {
-                                std::vector<uint8_t> aRec, bRec, cRec;
-                                if (!gather(srcIdx[r], aRec) || !gather(srcIdx[r + 1], bRec) || !gather(srcIdx[r + 2], cRec))
-                                {
-                                    continue;
-                                }
-                                float pa[3], pb[3], pc[3];
-                                readPos(aRec, pa); readPos(bRec, pb); readPos(cRec, pc);
-                                float pd[3] = { pa[0] + pc[0] - pb[0], pa[1] + pc[1] - pb[1], pa[2] + pc[2] - pb[2] };
-                                if (viewportOff) { toNdc(pa); toNdc(pb); toNdc(pc); toNdc(pd); }
-                                std::memcpy(aRec.data(), pa, 12); std::memcpy(bRec.data(), pb, 12); std::memcpy(cRec.data(), pc, 12);
-                                std::vector<uint8_t> dRec(bRec);
-                                std::memcpy(dRec.data(), pd, 12);
-                                expanded.insert(expanded.end(), aRec.begin(), aRec.end());
-                                expanded.insert(expanded.end(), bRec.begin(), bRec.end());
-                                expanded.insert(expanded.end(), cRec.begin(), cRec.end());
-                                expanded.insert(expanded.end(), aRec.begin(), aRec.end());
-                                expanded.insert(expanded.end(), cRec.begin(), cRec.end());
-                                expanded.insert(expanded.end(), dRec.begin(), dRec.end());
-                            }
-                            cmd.vertexData = std::move(expanded);
-                            cmd.vertexCount = (uint32_t)(cmd.vertexData.size() / realStride);
-                            cmd.indexData.clear();
-                            cmd.indexCount = 0;
-                            cmd.indexIs32Bit = false;
-                        }
-                        else if (isIndexed)
-                        {
-                            // Final review finding I1 (indexed side): vertexCount
-                            // isn't consumed by drawIndexedPrimitives (Metal
-                            // reads it from the index buffer), but keep it
-                            // descriptive of the real buffer capacity.
-                            cmd.vertexCount = bufferVertexCapacity;
-                            cmd.indexData = std::move(resolvedIndexData);
-                            cmd.indexCount = resolvedIndexCount;
-                            cmd.indexIs32Bit = indexIs32Bit;
-                        }
-                        else
-                        {
-                            // Final review finding I1 (non-indexed side): the
-                            // real draw count is the game's own numIndices
-                            // (vertex indices 0..numIndices-1 for kAutoIndex),
-                            // not however many vertices happen to fit in the
-                            // declared buffer -- that size is only a safety
-                            // cap, never the real draw count. A shared vertex
-                            // buffer drawn by many small draws would otherwise
-                            // redraw the whole buffer on every single call.
-                            cmd.vertexCount = (bufferVertexCapacity < di.numIndices) ? bufferVertexCapacity : di.numIndices;
-                            cmd.indexCount = 0;
-                            cmd.indexIs32Bit = false;
-                        }
-
-                        if (logFile_)
-                        {
-                            fprintf(logFile_, "%s-> DRAW_INDX_2: primType=%u vertexCount=%u indexCount=%u (indexed=%s)\n",
-                                indent, di.primType, cmd.vertexCount, cmd.indexCount, cmd.indexData.empty() ? "no" : "yes");
-                        }
-                        frameDrawList_.AddDrawCommand(std::move(cmd));
-                    }
+                    WriteGpuRegister(base, baseRegister + i, LoadU32(base, at(offsetBytes + 8 + i * 4)));
                 }
             }
-            else if (opcode == kOpcodeDrawIndx && count >= 2)
+
+            if (opcode == kOpcodeLoadAluConstant && count == 3)
             {
-                // DRAW_INDX has a leading viz-query-condition dword before
-                // the draw initiator (Xenia's ExecutePacketType3_DRAW_INDX).
-                uint32_t drawInitiatorValue = LoadU32(base, at(offsetBytes + 8));
-                gpuState_.WriteRegister(GpuRegisterState::kDrawInitiatorRegister, drawInitiatorValue);
+                // {address, type and index as in SET_CONSTANT, dword count}: the
+                // constants come from memory (Finding 206).
+                uint32_t address = (LoadU32(base, at(offsetBytes + 4)) & 0x1FFFFFFC) | 0xA0000000u;
+                uint32_t offsetType = LoadU32(base, at(offsetBytes + 8));
+                uint32_t dwords = LoadU32(base, at(offsetBytes + 12)) & 0xFFF;
+                static constexpr uint32_t kBanks[] = { 0x4000, 0x4800, 0x4900, 0x4908, 0x2000 };
+                uint32_t bank = (offsetType >> 16) & 0xFF;
+                for (uint32_t i = 0; bank < 5 && i < dwords; i++)
+                {
+                    WriteGpuRegister(base, kBanks[bank] + (offsetType & 0x7FF) + i, LoadU32(base, address + i * 4));
+                }
+            }
+
+            if (opcode == kOpcodeDrawIndx && count >= 2)
+            {
+                // A viz query dword comes before the draw initiator.
+                ExecuteDraw(base, count - 1, [&](uint32_t i) { return LoadU32(base, at(offsetBytes + 8 + i * 4)); });
+            }
+            else if (opcode == kOpcodeDrawIndx2 && count >= 1)
+            {
+                ExecuteDraw(base, count, [&](uint32_t i) { return LoadU32(base, at(offsetBytes + 4 + i * 4)); });
+            }
+
+            if (opcode == kOpcodeImLoad && count == 2)
+            {
+                // {address | shader type, start << 16 | dword count}
+                uint32_t addressType = LoadU32(base, at(offsetBytes + 4));
+                uint32_t startSize = LoadU32(base, at(offsetBytes + 8));
+                uint32_t address = (addressType & 0x1FFFFFFC) | 0xA0000000u;
+                LoadShader(addressType & 3, startSize, startSize & 0xFFFF, [&](uint32_t i) { return LoadU32(base, address + i * 4); });
             }
             else if (opcode == kOpcodeImLoadImmediate && count >= 2)
             {
-                // Real semantics (Xenia's ExecutePacketType3_IM_LOAD_IMMEDIATE):
-                // payload dword 0 is the shader type (0=vertex, 1=pixel),
-                // dword 1 is start_size (bits 16-31 = start, expected 0;
-                // bits 0-15 = size_dwords), followed by size_dwords raw
-                // big-endian microcode dwords embedded directly in the
-                // packet -- byte-swapped here the same way every other PM4
-                // dword in this file already is.
-                uint32_t shaderTypeValue = LoadU32(base, at(offsetBytes + 4));
-                uint32_t startSizeValue = LoadU32(base, at(offsetBytes + 8));
-                uint32_t start = startSizeValue >> 16;
-                uint32_t sizeDwords = startSizeValue & 0xFFFF;
+                // {shader type, start << 16 | dword count, microcode...}
+                uint32_t startSize = LoadU32(base, at(offsetBytes + 8));
+                LoadShader(LoadU32(base, at(offsetBytes + 4)), startSize, count - 2, [&](uint32_t i) { return LoadU32(base, at(offsetBytes + 12 + i * 4)); });
+            }
 
-                if (start != 0)
+            if (opcode == kOpcodeSwap && GpuRenderer_IsActive())
+            {
+                uint32_t fetch[6];
+                for (uint32_t i = 0; i < 6; i++)
                 {
-                    if (logFile_) fprintf(logFile_, "%s-> IM_LOAD_IMMEDIATE: non-zero start=%u, skipped\n", indent, start);
+                    fetch[i] = gpuState_.ReadRegister(GpuRegisterState::kVertexFetchConstantBase + i);
                 }
-                else if (count - 2 < sizeDwords)
-                {
-                    if (logFile_) fprintf(logFile_, "%s-> IM_LOAD_IMMEDIATE: packet too short for sizeDwords=%u (count=%u), skipped\n", indent, sizeDwords, count);
-                }
-                else if (shaderTypeValue != 0 && shaderTypeValue != 1)
-                {
-                    if (logFile_) fprintf(logFile_, "%s-> IM_LOAD_IMMEDIATE: unrecognized shaderType=%u, skipped\n", indent, shaderTypeValue);
-                }
-                else
-                {
-                    std::vector<uint32_t> microcodeDwords(sizeDwords);
-                    for (uint32_t i = 0; i < sizeDwords; i++)
-                    {
-                        microcodeDwords[i] = LoadU32(base, at(offsetBytes + 12 + i * 4));
-                    }
-                    DecodedShaderProgram program = DecodeShaderMicrocode(microcodeDwords.data(), sizeDwords, (int)shaderTypeValue);
-                    if (logFile_)
-                    {
-                        fprintf(logFile_, "%s-> IM_LOAD_IMMEDIATE: shaderType=%u sizeDwords=%u, %zu disassembly lines:\n",
-                            indent, shaderTypeValue, sizeDwords, program.disassemblyLines.size());
-                        for (const std::string& disasmLine : program.disassemblyLines)
-                        {
-                            fprintf(logFile_, "%s  %s\n", indent, disasmLine.c_str());
-                        }
-                    }
-                    uint32_t microcodeHash = Fnv1aHash(
-                        reinterpret_cast<const uint8_t*>(microcodeDwords.data()),
-                        microcodeDwords.size() * sizeof(uint32_t));
-                    uint32_t cachedHash = (shaderTypeValue == 0)
-                        ? shaderTranslationCache_.CurrentVertexShaderHash()
-                        : shaderTranslationCache_.CurrentPixelShaderHash();
-                    if (microcodeHash != cachedHash)
-                    {
-                        TranslationResult translation = TranslateShader(microcodeDwords.data(), sizeDwords, (int)shaderTypeValue);
-                        if (logFile_)
-                        {
-                            fprintf(logFile_, "%s-> IM_LOAD_IMMEDIATE: translation %s%s\n",
-                                indent, translation.success ? "succeeded" : "FAILED",
-                                translation.success ? "" : (" (" + translation.failureReason + ")").c_str());
-                        }
-                        if (shaderTypeValue == 0)
-                        {
-                            shaderTranslationCache_.UpdateVertexShader(microcodeHash, translation);
-                        }
-                        else
-                        {
-                            shaderTranslationCache_.UpdatePixelShader(microcodeHash, translation);
-                        }
-                    }
-                }
+                GpuRenderer_Swap(fetch);
             }
 
             offsetBytes += 4 + payloadBytes;

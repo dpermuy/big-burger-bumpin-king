@@ -5,7 +5,6 @@
 #include "xdvdfs.h"
 #include "gpu_trace.h"
 #include "guest_heap.h"
-#include "renderer_metal.h"
 
 #include <algorithm>
 #include <cctype>
@@ -1916,12 +1915,7 @@ PPC_FUNC(__imp__VdSwap)
     // has seen (Finding 35's indirect-buffer targets), growing substantially every
     // call. Real, but a genuinely separate per-frame scratch allocation, not literally
     // "into the primary ring buffer" for this title -- this fix is still correct and
-    // worth keeping, it just doesn't explain the ring-buffer-quiet mystery. Skipping
-    // Xenia's own PM4_XE_SWAP marker packet and physical-address frontbuffer
-    // patching -- both are Xenia-internal bookkeeping for its own asynchronous,
-    // multi-threaded GPU emulation (this project's ScanBuffer runs synchronously
-    // inside this same call, no separate GPU thread to signal), not part of the
-    // real hardware PM4 contract.
+    // worth keeping, it just doesn't explain the ring-buffer-quiet mystery.
     uint32_t swapBufferPtr = (uint32_t)ctx.r3.u64;
     uint32_t fetchPtr = (uint32_t)ctx.r4.u64;
     if (swapBufferPtr != 0)
@@ -1938,26 +1932,22 @@ PPC_FUNC(__imp__VdSwap)
         for (uint32_t i = 0; i < kFetchDwordCount; i++)
         {
             uint32_t value = fetchPtr != 0 ? PPC_LOAD_U32(fetchPtr + i * 4) : 0;
+            if (i == 1)
+            {
+                value &= 0x1FFFFFFF; // the caller passes a virtual address here
+            }
             PPC_STORE_U32(swapBufferPtr + 4 + i * 4, value);
         }
-        for (uint32_t i = 1 + kFetchDwordCount; i < 64; i++)
+        // Tells our command processor to show that texture, once it has
+        // executed everything before it (Finding 207).
+        constexpr uint32_t kSwapPacketAt = 1 + kFetchDwordCount;
+        PPC_STORE_U32(swapBufferPtr + kSwapPacketAt * 4, 0xC0000000u | (kPm4OpcodeSwap << 8));
+        PPC_STORE_U32(swapBufferPtr + kSwapPacketAt * 4 + 4, 0);
+        for (uint32_t i = kSwapPacketAt + 2; i < 64; i++)
         {
             PPC_STORE_U32(swapBufferPtr + i * 4, 0x80000000u); // TYPE2 NOP
         }
     }
-
-    // The frame-present call. Still no real rendering -- nothing to actually present,
-    // no renderer exists yet (Phase 3K only adds command-buffer tracing). Real frame
-    // presentation is future work once the renderer design (informed by this phase's
-    // trace output) exists.
-    //
-    // Ring-buffer scanning no longer happens here (Finding 57): it used to run
-    // synchronously inside this call, on this same thread, which meant it could
-    // never advance the fence while this same thread was stuck in a ring-space wait
-    // loop it was itself blocked on (sub_820B4EE8, Finding 56's confirmed-live
-    // deadlock). A dedicated pump thread (host/main.cpp) now calls
-    // g_gpuTracer.ScanAndTraceFrame independently, matching real hardware's
-    // asynchronous GPU consumption.
 
     // Real hardware fires a GPU/vblank interrupt once per presented frame, delivered
     // to whatever callback the title registered via VdSetGraphicsInterruptCallback.
@@ -1974,24 +1964,6 @@ PPC_FUNC(__imp__VdSwap)
         ctx.r4.u64 = g_gpuTracer.GraphicsInterruptContext();
         PPC_CALL_INDIRECT_FUNC(callback);
     }
-
-    // Milestone 1 (Metal renderer): record that a real frame was
-    // presented. Renderer_IsActive() is false in headless mode (the
-    // default, and this project's entire existing regression-testing
-    // methodology), making this a true zero-cost no-op there -- no
-    // renderer-module code runs at all unless --window was passed.
-    if (Renderer_IsActive())
-    {
-        Renderer_PostPresentSignal();
-    }
-    // Sub-project 2: move this frame's accumulated real draw commands to
-    // the "ready" list for the render thread to pick up at the next
-    // present. Called unconditionally (matches the existing
-    // PPC_STORE_U32 reset just above this block) -- SwapReady() is cheap
-    // (two vector moves under a short-held mutex) even when nothing was
-    // added, so there's no headless-mode cost concern here the way
-    // Renderer_PostPresentSignal has with Renderer_IsActive().
-    g_gpuTracer.DrawList().SwapReady();
 }
 
 PPC_FUNC(__imp__VdGetCurrentDisplayGamma)
