@@ -96,25 +96,10 @@ static uint8_t* SetupMemoryImage(const char* xexPath)
     constexpr uint32_t kKernelTickPointerSlot = 0x82670100; // r13(0x82670000) + 256
     PPC_STORE_U32(kKernelTickPointerSlot, kKernelTickStructAddr);
 
-    // field+76 of the loading-progress object at guest 0x826EB104's canonical
-    // pointer slot (Phase 3 investigation, Findings 106-118) is unconditionally
-    // gated: sub_82451408 skips the whole loading-complete path whenever it's
-    // <= 0, and sub_82451630 (the one-time boot-time initializer) sets it
-    // straight from this global via a config-lookup fallback chain. The raw
-    // XEX's .data section genuinely contains zero here too (confirmed live via
-    // XenonUtils' Image::Find, bypassing this project's own loader entirely --
-    // Finding 118), so like the kernel tick struct above, real console
-    // kernel/profile/settings machinery this project doesn't emulate must be
-    // what's supposed to populate it. 1 is a placeholder, not a researched
-    // correct value -- it's the minimum that satisfies the observed `<= 0`
-    // gate (and matches the sibling field+72, which is naturally 1 in this
-    // image), chosen to unblock forward progress; live-confirmed (Finding 118)
-    // to be necessary and sufficient to reach genuinely new code (real
-    // package-loading activity never observed before in this investigation)
-    // rather than just moving the hang. Revisit if real difficulty/profile
-    // settings loading is ever implemented.
-    constexpr uint32_t kLoadingProgressConfigSlot = 0x8270F784;
-    PPC_STORE_U32(kLoadingProgressConfigSlot, 1);
+    // The global at 0x8270F784 is deliberately left at the image's own value, 0. It is
+    // an auto-quit time in seconds: when positive, the frame loop exits into shutdown
+    // once that much time has passed. An earlier placeholder of 1 there was needed only
+    // because package loading was broken in other ways (Finding 192).
 
     // GPU MMIO register block at 0x7FC80000. Real hardware (and Xenia) trap these
     // reads; this harness backs them with plain memory, so registers the game polls
@@ -141,12 +126,18 @@ int main(int argc, char** argv)
     // arguments stay positional (xexPath, isoPath) in their original
     // relative order.
     bool windowMode = false;
+    // --seconds N: how long to let the game run before the watchdog ends the process.
+    int runSeconds = 10;
     std::vector<const char*> positionalArgs;
     for (int i = 1; i < argc; i++)
     {
         if (std::string(argv[i]) == "--window")
         {
             windowMode = true;
+        }
+        else if (std::string(argv[i]) == "--seconds" && i + 1 < argc)
+        {
+            runSeconds = std::atoi(argv[++i]);
         }
         else
         {
@@ -251,11 +242,10 @@ int main(int argc, char** argv)
     if (!windowMode)
     {
         // Existing behavior, byte-for-byte unchanged.
-        auto status = future.wait_for(std::chrono::seconds(10));
+        auto status = future.wait_for(std::chrono::seconds(runSeconds));
         if (status == std::future_status::timeout)
         {
-            HostPrintln("_xstart did not return within 10 seconds (watchdog timeout) -- "
-                "this is an expected, informative outcome for Phase 2A, not a crash.");
+            HostPrintln("Stopped after {} seconds (watchdog, see --seconds) -- the game was still running.", runSeconds);
             std::_Exit(2);
         }
 
@@ -270,11 +260,10 @@ int main(int argc, char** argv)
     // message as headless mode, then signals the AppKit loop to stop.
     std::atomic<int> watchdogResult{-1}; // set to 0 (returned normally) or 2 (timeout) below
     std::thread watchdogThread([&]() {
-        auto status = future.wait_for(std::chrono::seconds(10));
+        auto status = future.wait_for(std::chrono::seconds(runSeconds));
         if (status == std::future_status::timeout)
         {
-            HostPrintln("_xstart did not return within 10 seconds (watchdog timeout) -- "
-                "this is an expected, informative outcome for Phase 2A, not a crash.");
+            HostPrintln("Stopped after {} seconds (watchdog, see --seconds) -- the game was still running.", runSeconds);
             watchdogResult.store(2);
         }
         else
