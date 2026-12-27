@@ -1,47 +1,35 @@
-# Handoff: Phase 3 (big-burger-bumpin-king), continue the stall investigation
+# Handoff: Phase 3 (big-burger-bumpin-king)
 
-Paste this into a new session started in the repo
-(`/Users/dylan/Documents/GitHub/big-burger-bumpin-king`), or ask it to read this file.
+Paste this into a new session started in the repo, or ask it to read this file.
 
 ## Read first
 
-1. `docs/superpowers/specs/phase3-status-summary.md` (current state, chain, open questions)
-2. `docs/superpowers/specs/phase3-past-loading-screen-investigation.txt`, Findings 165-190 (latest evidence)
+1. `docs/superpowers/specs/phase3-status-summary.md`
+2. `docs/superpowers/specs/phase3-past-loading-screen-investigation.txt`, Findings 191-196
 
-## Where things are
+## Working with the project
 
-- Branch `master`, last pushed commit `7ec1083` (Finding 190), plus the status
-  update commit. The tree is clean apart from untracked files.
-- Build: `cmake --build build --target BigBumpinHost`. Run: `./build/BigBumpinHost --window`.
-- `private/` is git-ignored: generated PPC code lives there. Temporary edits
-  there must be reverted by hand (keep a backup in
-  `/Users/dylan/.claude/jobs/011990e5/tmp/` before editing).
-- `timeout` is not installed on this Mac: use background launch and `pkill`.
-- lldb conditional breakpoints with `*(unsigned int*)$x0` do not fire here.
-  Use unconditional breakpoints with `memory read` and `bt`.
+- Build: `cmake --build build`. Tests: `ctest --test-dir build`.
+- Run: `./build/BigBumpinHost --window --seconds 35` (the default is 10 seconds).
+- Never edit `private/ppc` by hand. Change the tools, `patches/` or `config/`, then
+  run `tools/regenerate_ppc.sh` (10 s; a full rebuild takes 40 s).
+- For temporary probes, override a guest function in `host/game_overrides.cpp` and
+  call its `__imp__` version. This needs no change to generated code.
+- `sample <pid> 1` shows every guest thread's call stack.
+- `timeout` is not installed on this Mac. lldb conditional breakpoints with
+  `*(unsigned int*)$x0` do not fire here.
+- The progress page is generated from the findings log on every push. A finding
+  starts a paragraph with `Finding N: `, and its first sentence is the title. Run
+  `python3 tools/generate_progress_dashboard.py` before a commit that changes the
+  generated code: it updates `docs/recomp_stats.json`. New stages go in `MILESTONES`.
 
 ## The next question
 
-Find the writer of the flag at `obj+816` bit 0 (object = global at -29808, lis
--32143 offset -29808, guest 0x82710000 - 29808 = 0x82708B90 for the global
-slot). `sub_82461BE8` (shutdown drain) waits while it is set (Finding 190).
-Also, find the producer of event handle 0x1004 (stored at guest 0x82660018,
-created by `sub_8212A710` via `sub_820A9750`). The worker `sub_82127EE0`
-waits on it (Findings 183-188).
-
-## Method that worked
-
-- Watchpoint (lldb, `watchpoint set expression -s 4 -- 0x7000000000ULL + <guest>`)
-  set at a known entry point, then `continue` and `bt`. Host address = guest +
-  0x7000000000.
-- Breakpoint on `__imp__<name>` with `bt` to find callers.
-- Forced test: change one behavior in `host/kernel_impl.cpp`, rebuild, run,
-  compare presents / write-pointer moves / draw counts in `gpu_trace.log`,
-  then revert with `git checkout`.
+The game presents frames for the whole run, but `CP_RB_WPTR` last moves at 4.0 s
+(Finding 196). Find out why. Start with the overrides in `host/game_overrides.cpp`.
 
 ## Do not
 
-- Commit temporary probes or test values. The placeholder in `host/main.cpp`
-  stays at 1 until a researched value is found.
-- Pick a loading threshold by sweeping. Sweeps only move the teardown time.
-- Trust the 10-second watchdog as a stop signal. It is a harness limit.
+- Commit temporary probes or test values.
+- Trust a conclusion from before Finding 191 without checking it again. Those runs
+  had skipped instructions, skipped switch cases and missing files.

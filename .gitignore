@@ -6,3 +6,11 @@ build/
 site/
 tools/.ppc_xref_cache.json
 tools/__pycache__/
+gpu_trace.log
+config/.regenerate.toml
+
+# Agent skill installs (local tooling, not part of the project)
+.agents/
+.aider-desk/
+.continue/
+skills-lock.json
