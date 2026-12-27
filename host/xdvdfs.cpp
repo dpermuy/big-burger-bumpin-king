@@ -13,10 +13,10 @@ namespace
     constexpr uint64_t kVolumeDescriptorOffset = 0x10000;
     constexpr char kMagic[20] = { 'M','I','C','R','O','S','O','F','T','*','X','B','O','X','*','M','E','D','I','A' };
 
-    std::string ToLower(const std::string& s)
+    std::string ToUpper(const std::string& s)
     {
         std::string result = s;
-        std::transform(result.begin(), result.end(), result.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        std::transform(result.begin(), result.end(), result.begin(), [](unsigned char c) { return (char)std::toupper(c); });
         return result;
     }
 
@@ -81,7 +81,7 @@ bool XdvdfsImage::SearchDirectory(uint32_t tableSector, uint32_t tableSize, cons
         file_.read(reinterpret_cast<char*>(table.data()), tableSize);
     }
 
-    std::string targetLower = ToLower(name);
+    const std::string target = ToUpper(name);
     uint32_t entryOffset = 0; // BST root is the entry at offset 0 of the table
 
     while (true)
@@ -117,19 +117,13 @@ bool XdvdfsImage::SearchDirectory(uint32_t tableSector, uint32_t tableSize, cons
             break;
         }
 
-        std::string entryName(reinterpret_cast<char*>(&table[entryOffset + 14]), nameLength);
+        const std::string entryName = ToUpper(std::string(reinterpret_cast<char*>(&table[entryOffset + 14]), nameLength));
 
-        // Confirmed via a real, reproducible lookup failure (Finding 30, phase3 spec):
-        // "speech_generic.xen" -- all-lowercase -- sits in a real XDVDFS directory
-        // alongside many mixed-case "s_Xxx" siblings (e.g. "s_Generic.xen"). Navigating
-        // by a lowercase-folded comparison sends the search down the wrong subtree,
-        // because the on-disk tree is genuinely built by comparing the ORIGINAL,
-        // case-preserved bytes (uppercase ASCII sorts before lowercase), not a
-        // case-folded order. Case-insensitive equality is still the right behavior for
-        // the final name match (confirmed correct for every prior successful lookup
-        // this project has made); only the tree-navigation comparison needed to switch
-        // to raw bytes to match how the directory was actually built.
-        if (targetLower == ToLower(entryName))
+        // The on-disk tree is ordered by UPPERCASE-folded names. The case matters for
+        // '_' (0x5F), which sorts after 'A'-'Z' but before 'a'-'z': a lowercase fold
+        // (Finding 30) or a raw byte comparison (its first fix) takes the wrong branch
+        // for some names (Finding 191).
+        if (target == entryName)
         {
             outEntry.startSector = startSector;
             outEntry.fileSize = fileSize;
@@ -137,7 +131,7 @@ bool XdvdfsImage::SearchDirectory(uint32_t tableSector, uint32_t tableSize, cons
             return true;
         }
 
-        if (name < entryName)
+        if (target < entryName)
         {
             // Confirmed via real captured data (a genuine right_offset=0 on a non-root
             // entry): 0 is also a "no child" sentinel alongside 0xFFFF, not a pointer
@@ -153,12 +147,7 @@ bool XdvdfsImage::SearchDirectory(uint32_t tableSector, uint32_t tableSize, cons
         }
     }
 
-    // Fallback: the BST navigation above assumes the target's case-sensitive
-    // ordering relative to the tree's real on-disk sort matches what led us here.
-    // If it didn't find a match (including hitting a bad offset or truncated
-    // entry), fall back to a linear scan of the whole table -- slower, but
-    // guaranteed correct regardless of any remaining comparison-order edge case,
-    // and this function is not called often enough for that cost to matter.
+    // Fallback: scan the whole table, in case a disc's tree is not ordered as expected.
     uint32_t linearOffset = 0;
     while ((uint64_t)linearOffset + 14 <= tableSize)
     {
@@ -168,11 +157,17 @@ bool XdvdfsImage::SearchDirectory(uint32_t tableSector, uint32_t tableSize, cons
         std::memcpy(&fileSize, &table[linearOffset + 8], 4);
         attributes = table[linearOffset + 12];
         nameLength = table[linearOffset + 13];
-        if (nameLength == 0xFF) break;
+        if (nameLength == 0xFF)
+        {
+            // Entries never cross a sector boundary, so the end of EVERY sector can be
+            // 0xFF padding, not only the end of the table: go on with the next sector.
+            linearOffset = (uint32_t)((linearOffset / kSectorSize + 1) * kSectorSize);
+            continue;
+        }
         if ((uint64_t)linearOffset + 14 + nameLength > tableSize) break;
 
-        std::string entryName(reinterpret_cast<char*>(&table[linearOffset + 14]), nameLength);
-        if (targetLower == ToLower(entryName))
+        const std::string entryName = ToUpper(std::string(reinterpret_cast<char*>(&table[linearOffset + 14]), nameLength));
+        if (target == entryName)
         {
             outEntry.startSector = startSector;
             outEntry.fileSize = fileSize;
