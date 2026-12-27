@@ -1,2 +1,8 @@
 add_executable(FindSpecialAddresses find_special_addresses.cpp)
 target_link_libraries(FindSpecialAddresses PRIVATE XenonUtils)
+
+add_executable(FindUnboundedSwitches find_unbounded_switches.cpp)
+target_link_libraries(FindUnboundedSwitches PRIVATE XenonUtils)
+
+add_executable(FindSwitchFunctions find_switch_functions.cpp)
+target_link_libraries(FindSwitchFunctions PRIVATE XenonUtils)

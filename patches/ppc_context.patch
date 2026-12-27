@@ -1,0 +1,68 @@
+--- a/ppc_context.h
++++ b/ppc_context.h
+@@ -9,6 +9,7 @@
+ #include <cmath>
+ #include <csetjmp>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ 
+@@ -110,7 +111,7 @@
+ #define PPC_LOOKUP_FUNC(x, y) *(PPCFunc**)(x + PPC_IMAGE_BASE + PPC_IMAGE_SIZE + (uint64_t(uint32_t(y) - PPC_CODE_BASE) * 2))
+ 
+ #ifndef PPC_CALL_INDIRECT_FUNC
+-#define PPC_CALL_INDIRECT_FUNC(x) (PPC_LOOKUP_FUNC(base, x))(ctx, base)
++#define PPC_CALL_INDIRECT_FUNC(x) PPC_GuardedCallIndirect(ctx, base, (x))
+ #endif
+ 
+ typedef void PPCFunc(struct PPCContext& __restrict__ ctx, uint8_t* base);
+@@ -122,6 +123,41 @@
+ };
+ 
+ extern PPCFuncMapping PPCFuncMappings[];
++
++// A guest indirect call (bctrl/bctr through a computed function pointer) whose
++// target isn't a real guest code address -- most commonly 0, from a fallback
++// path that assumed some not-yet-initialized object would already be set up
++// (Phase 3 investigation, Findings 119/125: this exact shape, a deferred-work
++// queue item not yet drained when it's first used) -- makes PPC_LOOKUP_FUNC's
++// own address arithmetic wrap: `uint32_t(0) - PPC_CODE_BASE` underflows to a
++// huge value, landing the lookup far outside the real function table and
++// faulting on the read itself, before any null-pointer check on the result
++// could even run. This is architecturally guaranteed to recur throughout the
++// rest of this title's code (any fallback-to-null-then-call-through-it
++// pattern hits it identically), not something to special-case per call site.
++// Guard the lookup itself: skip any target outside the real code range, log
++// once, and return rather than crash -- same tradeoff this project already
++// made for the kernel tick struct and GPU registers (host/main.cpp): a
++// real console doesn't just stop running when a title does something odd,
++// and neither should this.
++inline void PPC_GuardedCallIndirect(struct PPCContext& ctx, uint8_t* base, uint32_t target)
++{
++    if (target >= PPC_CODE_BASE && target < PPC_CODE_BASE + PPC_IMAGE_SIZE)
++    {
++        PPCFunc* fn = PPC_LOOKUP_FUNC(base, target);
++        if (fn != nullptr)
++        {
++            fn(ctx, base);
++            return;
++        }
++    }
++    static int loggedCount = 0;
++    if (loggedCount < 20)
++    {
++        loggedCount++;
++        fprintf(stderr, "[guard] PPC_CALL_INDIRECT_FUNC: refusing call to invalid guest address 0x%X (no-op)\n", target);
++    }
++}
+ 
+ union PPCRegister
+ {
+@@ -700,4 +736,6 @@
+ #   error "Missing implementation for __rdtsc()"
+ #endif
+ 
++#include "ppc_extra_ops.h"
++
+ #endif

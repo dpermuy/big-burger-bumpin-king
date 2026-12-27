@@ -17,11 +17,17 @@ add_compile_options(
 add_subdirectory(thirdparty/XenonRecomp)
 add_subdirectory(tools)
 
+enable_testing()
+add_executable(XdvdfsLookupTest tests/xdvdfs_lookup_test.cpp host/xdvdfs.cpp)
+add_test(NAME XdvdfsLookup COMMAND XdvdfsLookupTest
+    "${CMAKE_CURRENT_SOURCE_DIR}/Big Bumpin' (USA).iso" "${CMAKE_CURRENT_SOURCE_DIR}/private/extracted")
+set_tests_properties(XdvdfsLookup PROPERTIES SKIP_RETURN_CODE 77)
+
 file(GLOB BIGBUMPIN_PPC_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/private/ppc/*.cpp")
 
 if(BIGBUMPIN_PPC_SOURCES)
     add_library(BigBumpinPPC STATIC ${BIGBUMPIN_PPC_SOURCES})
-    target_include_directories(BigBumpinPPC PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/private/ppc")
+    target_include_directories(BigBumpinPPC PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/private/ppc" "${CMAKE_CURRENT_SOURCE_DIR}/host")
     target_link_libraries(BigBumpinPPC PRIVATE XenonUtils)
     # Genuine, side-effect-free idle/wait loops in the real game code (e.g.
     # the top-level "spin forever once the main loop returns" fallback at
@@ -36,7 +42,11 @@ if(BIGBUMPIN_PPC_SOURCES)
     target_compile_options(BigBumpinPPC PRIVATE -Wno-unused-label -Wno-unused-variable -fno-finite-loops)
 
     add_executable(BigBumpinHost host/main.cpp host/kernel_stubs.cpp host/kernel_impl.cpp host/xdvdfs.cpp host/gpu_trace.cpp host/gpu_state.cpp host/gpu_draw_list.cpp host/shader_decode.cpp host/shader_translate.cpp host/game_overrides.cpp host/renderer_metal.mm)
-    target_include_directories(BigBumpinHost PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/private/ppc")
     target_link_libraries(BigBumpinHost PRIVATE BigBumpinPPC XenonUtils fmt::fmt "-framework Metal" "-framework MetalKit" "-framework Cocoa" "-framework QuartzCore")
     set_source_files_properties(host/renderer_metal.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+
+    add_executable(PpcExtraOpsTest tests/ppc_extra_ops_test.cpp)
+    target_include_directories(PpcExtraOpsTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/private/ppc" "${CMAKE_CURRENT_SOURCE_DIR}/host")
+    target_link_libraries(PpcExtraOpsTest PRIVATE XenonUtils)
+    add_test(NAME PpcExtraOps COMMAND PpcExtraOpsTest)
 endif()
